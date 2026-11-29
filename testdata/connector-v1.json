@@ -1,0 +1,46 @@
+{
+  "poll": {
+    "version": 1,
+    "job": {
+      "id": "00000000-0000-4000-8000-000000000001",
+      "sourceId": "00000000-0000-4000-8000-000000000002",
+      "expiresAt": "2026-11-28T13:00:30Z",
+      "filter": {
+        "from": "2026-11-27T13:00:00Z",
+        "to": "2026-11-28T13:00:00Z",
+        "ip": "2001:db8::42"
+      },
+      "rowLimit": 200
+    }
+  },
+  "result": {
+    "version": 1,
+    "status": "complete",
+    "matched": 2,
+    "scannedBytes": 314,
+    "statusCounts": { "401": 1 },
+    "outcomeCounts": { "failure": 1 },
+    "rows": [
+      {
+        "at": "2026-11-28T12:13:00Z",
+        "kind": "auth",
+        "ip": "2001:db8::42",
+        "outcome": "failure"
+      },
+      {
+        "at": "2026-11-28T12:12:00Z",
+        "kind": "access",
+        "ip": "2001:db8::42",
+        "path": "/login",
+        "method": "POST",
+        "status": 401
+      }
+    ],
+    "buckets": [{ "at": "2026-11-28T12:00:00Z", "count": 2 }],
+    "coverage": [
+      { "kind": "access", "status": "complete" },
+      { "kind": "error", "status": "unavailable", "reason": "not_configured" },
+      { "kind": "auth", "status": "complete" }
+    ]
+  }
+}
