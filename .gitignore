@@ -1,0 +1,14 @@
+auditglance-connector
+auditglance-connector-linux-*
+dist/
+connector.json
+runtime.json
+state/
+*.test
+*.pem
+*.key
+*.p12
+*.pfx
+.env
+.env.*
+.DS_Store

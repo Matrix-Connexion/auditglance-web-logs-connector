@@ -1,0 +1,47 @@
+[Unit]
+Description=AuditGlance Web Logs Connector
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=auditglance-weblogs
+Group=auditglance-weblogs
+ExecStart=/usr/local/bin/auditglance-connector -config /etc/auditglance-web-logs/runtime.json
+StateDirectory=auditglance-web-logs
+StateDirectoryMode=0700
+UMask=0077
+Environment=GOMAXPROCS=1
+Environment=GOMEMLIMIT=64MiB
+CPUQuota=25%
+MemoryMax=128M
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=20s
+KillMode=mixed
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/run/docker.sock -/run/podman/podman.sock
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SocketBindDeny=any
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

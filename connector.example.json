@@ -1,0 +1,12 @@
+{
+  "apiBase": "https://logs.auditglance.example",
+  "connectorBase": "https://connect.logs.auditglance.example",
+  "stateDir": "/var/lib/auditglance-web-logs",
+  "timezone": "UTC",
+  "visiblePathPrefixes": ["/robots.txt", "/login"],
+  "sensitivePathPrefixes": [],
+  "logs": [
+    {"path": "/var/log/auditglance-source/access.log", "format": "caddy-access"},
+    {"path": "/var/log/auditglance-source/error.log", "format": "caddy-error"}
+  ]
+}
