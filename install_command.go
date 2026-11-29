@@ -12,6 +12,7 @@ const hostHelp = `AuditGlance Web Logs Connector
   upgrade
   uninstall [--yes]
   doctor
+  export-service-journal --output-dir DIRECTORY --unit NAME.service [--unit NAME.service]
   --version
 
 Host management commands require Linux with systemd and sudo.

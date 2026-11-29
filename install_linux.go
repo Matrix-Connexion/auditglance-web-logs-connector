@@ -41,6 +41,9 @@ func runHostCommand(args []string, input io.Reader, output, diagnostic io.Writer
 	if len(args) == 0 {
 		return false, nil
 	}
+	if args[0] == "export-service-journal" {
+		return true, runServiceJournalCommand(args[1:], output)
+	}
 	if args[0] == "_verify-runtime" {
 		if len(args) != 2 || os.Geteuid() == 0 {
 			return true, errors.New("runtime verification requires the unprivileged connector account")

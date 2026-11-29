@@ -61,6 +61,9 @@ type V2Stream struct {
 }
 
 func (stream V2Stream) kind() string {
+	if stream.Format == "service-jsonl" {
+		return "service"
+	}
 	if stream.Format == "auth-jsonl" {
 		return "auth"
 	}
@@ -196,11 +199,14 @@ func (stream V2Stream) validate(scopes map[string]V2Scope, installs map[string]V
 	}
 	switch stream.Format {
 	case "caddy-access", "caddy-error", "nginx-access", "nginx-error", "nginx-vhost-access",
-		"apache-access", "apache-error", "apache-vhost-access", "auth-jsonl":
+		"apache-access", "apache-error", "apache-vhost-access", "auth-jsonl", "service-jsonl":
 	default:
 		return errors.New("unsupported scoped stream log format")
 	}
-	if prefix, _, _ := strings.Cut(stream.Format, "-"); prefix != "auth" && prefix != installs[installation].Server {
+	if stream.Format == "service-jsonl" && (stream.Mode != "installation" || stream.Envelope != "") {
+		return errors.New("service events require a dedicated installation-scoped JSONL file")
+	}
+	if prefix, _, _ := strings.Cut(stream.Format, "-"); prefix != "auth" && prefix != "service" && prefix != installs[installation].Server {
 		return errors.New("stream format conflicts with its installation server")
 	}
 	if stream.Mode == "host" {

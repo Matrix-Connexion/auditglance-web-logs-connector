@@ -84,10 +84,10 @@ func parseRecord(format string, record []byte, location *time.Location) (Row, bo
 
 func parseCaddy(format string, record []byte) (Row, bool) {
 	row, _, ok := parseCaddyWithHost(format, record)
-	return row, ok
+	return row.Row, ok
 }
 
-func parseCaddyWithHost(format string, record []byte) (Row, string, bool) {
+func parseCaddyWithHost(format string, record []byte) (scopedRow, string, bool) {
 	var entry struct {
 		Timestamp *float64 `json:"ts"`
 		Level     string   `json:"level"`
@@ -106,18 +106,18 @@ func parseCaddyWithHost(format string, record []byte) (Row, string, bool) {
 		} `json:"request"`
 	}
 	if json.Unmarshal(record, &entry) != nil || entry.Timestamp == nil || *entry.Timestamp < 0 || *entry.Timestamp >= 253402300800 {
-		return Row{}, "", false
+		return scopedRow{}, "", false
 	}
 	seconds, fraction := math.Modf(*entry.Timestamp)
 	at := time.Unix(int64(seconds), int64(math.Round(fraction*1e9))).UTC()
-	row := Row{At: at, Kind: "error", Severity: severity(entry.Level)}
+	row := scopedRow{Row: Row{At: at, Kind: "error", Severity: severity(entry.Level)}}
 	if format == "caddy-access" {
 		if entry.Request == nil {
-			return Row{}, "", false
+			return scopedRow{}, "", false
 		}
 		row.Kind, row.Severity = "access", ""
 	} else if row.Severity == "" {
-		return Row{}, "", false
+		return scopedRow{}, "", false
 	} else {
 		detail := entry.Error
 		if detail == "" {
@@ -131,8 +131,10 @@ func parseCaddyWithHost(format string, record []byte) (Row, string, bool) {
 	if entry.Request != nil {
 		_ = json.Unmarshal(entry.Request.Host, &host)
 		row.IP = normalizedIP(entry.Request.ClientIP)
-		if row.IP == "" {
-			row.IP = normalizedIP(entry.Request.RemoteIP)
+		if row.IP != "" {
+			row.IPSource = "caddy_client"
+		} else if remote := normalizedIP(entry.Request.RemoteIP); remote != "" {
+			row.IP, row.IPSource = remote, "caddy_remote"
 		}
 		row.Method = safeMethod(entry.Request.Method)
 		row.Path = safePath(entry.Request.URI)

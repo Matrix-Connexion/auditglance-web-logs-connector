@@ -1,13 +1,37 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
+	"regexp"
 	"strings"
 	"time"
 )
 
-func parseV2Record(format string, record []byte, location *time.Location) (Row, string, bool) {
+type serviceEvent struct {
+	Unit  string `json:"unit"`
+	Event string `json:"event"`
+}
+
+var serviceUnitPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,119}\.service$`)
+
+func validServiceUnit(unit string) bool { return serviceUnitPattern.MatchString(unit) }
+
+func parseV2Record(format string, record []byte, location *time.Location) (scopedRow, string, bool) {
 	switch format {
+	case "service-jsonl":
+		var event struct {
+			Timestamp time.Time `json:"timestamp"`
+			serviceEvent
+		}
+		if json.Unmarshal(record, &event) != nil || !validEventTime(event.Timestamp) || !validServiceUnit(event.Unit) {
+			return scopedRow{}, "", false
+		}
+		switch event.Event {
+		case "started", "stopped", "reloaded", "failed":
+			return scopedRow{Row: Row{At: event.Timestamp.UTC(), Kind: "service"}, Service: &event.serviceEvent}, "", true
+		}
+		return scopedRow{}, "", false
 	case "caddy-access", "caddy-error":
 		row, host, ok := parseCaddyWithHost(format, record)
 		return row, normalizeV2Host(host), ok
@@ -15,21 +39,25 @@ func parseV2Record(format string, record []byte, location *time.Location) (Row, 
 		line := string(record)
 		if split := strings.IndexAny(line, " \t"); split > 0 {
 			if row, ok := parseCombined(strings.TrimLeft(line[split+1:], " \t")); ok {
-				return row, normalizeV2Host(line[:split]), true
+				return scopedRow{Row: row}, normalizeV2Host(line[:split]), true
 			}
 		}
 		// A combined entry can lack the host field while its timestamp remains usable.
 		row, ok := parseCombined(line)
-		return row, "", ok
+		return scopedRow{Row: row}, "", ok
 	case "nginx-error":
 		row, ok := parseNginxErrorWithZone(string(record), location, true)
-		return row, "", ok
+		return scopedRow{Row: row}, "", ok
 	case "apache-error":
 		row, ok := parseApacheErrorWithZone(string(record), location, true)
-		return row, "", ok
+		return scopedRow{Row: row}, "", ok
 	default:
 		row, ok := parseRecord(format, record, location)
-		return row, "", ok
+		scoped := scopedRow{Row: row}
+		if row.Kind == "auth" {
+			scoped.IPSource = "auth_event"
+		}
+		return scoped, "", ok
 	}
 }
 

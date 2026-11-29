@@ -160,6 +160,10 @@ func (state *localState) save(name string, value any) error {
 	if err != nil {
 		return err
 	}
+	return state.saveBytes(name, data)
+}
+
+func (state *localState) saveBytes(name string, data []byte) error {
 	file, err := os.CreateTemp(state.dir, ".write-*")
 	if err != nil {
 		return err

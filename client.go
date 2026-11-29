@@ -68,6 +68,9 @@ func (client connectorClient) post(ctx context.Context, base string, path string
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json")
+	if path == "/v2/connector/poll" {
+		request.Header.Set("X-AuditGlance-Features", "investigations-v1")
+	}
 	response, err := client.http.Do(request)
 	if err != nil {
 		return errors.New("HTTPS connector request failed")
@@ -155,11 +158,28 @@ func (client connectorClient) register(ctx context.Context, base string, token s
 
 func encodeResult(result any) ([]byte, error) {
 	data, err := json.Marshal(result)
-	if err != nil {
-		return nil, errors.New("failed to encode connector result")
+	if err != nil || len(data) <= investigationWireLimit {
+		return data, err
 	}
-	if len(data) > maxResultBytes {
-		return nil, errors.New("connector result exceeds its wire budget")
+	// Older protocols express truncation through matched versus the returned
+	// row count. Keep all aggregate and coverage fields in their original shape.
+	switch value := result.(type) {
+	case Result:
+		rows := value.Rows
+		n := largestPrefix(len(rows), func(n int) bool {
+			value.Rows = rows[:n]
+			return encodedWithin(value, investigationWireLimit)
+		})
+		value.Rows = rows[:n]
+		return json.Marshal(value)
+	case v2Result:
+		rows := value.Rows
+		n := largestPrefix(len(rows), func(n int) bool {
+			value.Rows = rows[:n]
+			return encodedWithin(value, investigationWireLimit)
+		})
+		value.Rows = rows[:n]
+		return json.Marshal(value)
 	}
-	return data, nil
+	return nil, errors.New("connector result exceeds its wire budget")
 }

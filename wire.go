@@ -36,13 +36,17 @@ type Filter struct {
 }
 
 func (filter Filter) validate() error {
+	return filter.validateVersion(false)
+}
+
+func (filter Filter) validateVersion(service bool) error {
 	if filter.From.IsZero() || !filter.From.Before(filter.To) || filter.To.Sub(filter.From) > 7*24*time.Hour {
 		return errors.New("invalid search window")
 	}
 	if filter.IP != "" && normalizedIP(filter.IP) != filter.IP {
 		return errors.New("invalid exact IP filter")
 	}
-	if filter.Kind != "" && filter.Kind != "access" && filter.Kind != "error" && filter.Kind != "auth" {
+	if filter.Kind != "" && filter.Kind != "access" && filter.Kind != "error" && filter.Kind != "auth" && !(service && filter.Kind == "service") {
 		return errors.New("invalid event kind filter")
 	}
 	if filter.Path != "" && !validFilterPath(filter.Path) {
@@ -129,6 +133,10 @@ type Job struct {
 }
 
 func (job Job) validate(sourceID string, now time.Time) error {
+	return job.validateVersion(sourceID, now, false)
+}
+
+func (job Job) validateVersion(sourceID string, now time.Time, service bool) error {
 	if !idPattern.MatchString(job.ID) || job.SourceID != sourceID {
 		return errors.New("invalid job identity")
 	}
@@ -138,7 +146,7 @@ func (job Job) validate(sourceID string, now time.Time) error {
 	if job.RowLimit != nil && (*job.RowLimit < 1 || *job.RowLimit > maxRows) {
 		return errors.New("row limit is outside the accepted range")
 	}
-	return job.Filter.validate()
+	return job.Filter.validateVersion(service)
 }
 
 func (job Job) rowsRequested() int {

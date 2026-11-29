@@ -232,10 +232,10 @@ func (counts *rowCounts) apply(result *Result) {
 }
 
 func (search *searchScan) scanSource(source LogSource, location *time.Location, state *scanState) {
-	scanSourceFiles(search.budget, source.Path, state, search.consumeRecords(source.Format, location, state))
+	scanSourceFiles(search.budget, source.Path, state, time.Time{}, search.consumeRecords(source.Format, location, state))
 }
 
-func scanSourceFiles(budget *scanBudget, sourcePath string, state *scanState, consume func([]byte) bool) {
+func scanSourceFiles(budget *scanBudget, sourcePath string, state *scanState, serviceWindowEnd time.Time, consume func([]byte) bool) {
 	if err := budget.check(); err != nil {
 		state.note(scanErrorReason(err))
 		return
@@ -249,6 +249,16 @@ func scanSourceFiles(budget *scanBudget, sourcePath string, state *scanState, co
 	base := filepath.Base(sourcePath)
 	active := logCandidate{name: base}
 	active.info, _ = root.Lstat(base)
+	if !serviceWindowEnd.IsZero() {
+		// Service exports replace the complete snapshot. The validated open inode
+		// supplies both records and the cutoff even when a refresh renames a new file over it.
+		if err := scanLogFile(budget, root, active, state, consume); err != nil {
+			state.note(scanErrorReason(err))
+		} else if serviceWindowEnd.After(active.modified()) {
+			state.note("retention_window")
+		}
+		return
+	}
 	rotated, err := rotatedFiles(root, base)
 	if err != nil {
 		state.note(scanErrorReason(err))

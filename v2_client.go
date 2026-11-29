@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -113,6 +114,11 @@ type v2PollState struct {
 
 func (state *v2PollState) poll(ctx context.Context, cfg Config, client connectorClient) (*v2Job, error) {
 	if !time.Now().Before(state.nextSummary) {
+		if cfg.StateDir != "" {
+			if err := cleanInvestigationStore(cfg.StateDir, time.Now(), 0); err != nil {
+				log.Print("Cannot maintain the private investigation snapshot store")
+			}
+		}
 		payload, err := json.Marshal(configurationSummary(cfg, state.revision))
 		if err != nil {
 			return nil, err

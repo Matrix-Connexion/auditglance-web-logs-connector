@@ -84,8 +84,86 @@ docker compose up -d auditglance-connector
 | `apache-vhost-access` | `%v` (or `%v:%p`) + space + Apache `combined` access log |
 | `apache-error` | Apache HTTP Server 2.4 standard error log (requires IANA `parseTimezone`) |
 | `auth-jsonl` | Application sign-in JSONL (`at`/`timestamp`, `ip`, `outcome`: `success`/`failure`/`throttled`) |
+| `service-jsonl` | Approved installation lifecycle JSONL with `timestamp`, `unit` and `event` |
 
 For Docker containers using the `json-file` logging driver, set `"envelope": "docker-json"` and `"dockerStream": "stdout"` (access) or `"stderr"` (error) on a v2 stream pointing to `/var/lib/docker/containers/<id>/<id>-json.log`.
+
+---
+
+## Opt in to systemd service lifecycle events
+
+On a Linux systemd host with the connector already installed, a separate systemd timer can publish lifecycle events for explicitly approved `.service` units. Use one output directory and timer per approved installation. The exported rows contain an RFC3339 UTC timestamp, the exact unit name and one of `started`, `stopped`, `reloaded` or `failed`. The exporter reads structured system-manager entries from PID 1. It skips application output and journal message text. The connector keeps its dedicated unprivileged account and reads only the resulting JSONL file through its approved read-only mount. [systemd journal fields](https://www.freedesktop.org/software/systemd/man/latest/systemd.journal-fields.html)
+
+Replace the example installation UUID and `nginx.service` below with the same approved installation UUID and its exact systemd unit. Use `systemctl show nginx.service --property=Id --value` to check the canonical unit name. For an installation with multiple approved services, repeat `--unit` once per service.
+
+```sh
+sudo install -d -o root -g root -m 0755 /var/lib/auditglance-service-events
+sudo install -d -o root -g auditglance-weblogs -m 0750 /var/lib/auditglance-service-events/11111111-1111-4111-8111-111111111111
+```
+
+Save this service as `/etc/systemd/system/auditglance-journal-nginx.service` as root.
+
+```ini
+[Unit]
+Description=Export approved AuditGlance service lifecycle events
+
+[Service]
+Type=oneshot
+User=root
+Group=auditglance-weblogs
+ExecStart=/usr/local/bin/auditglance-connector export-service-journal --output-dir /var/lib/auditglance-service-events/11111111-1111-4111-8111-111111111111 --unit nginx.service
+TimeoutStartSec=30s
+UMask=0077
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/var/lib/auditglance-web-logs -/etc/auditglance-web-logs
+ReadWritePaths=/var/lib/auditglance-service-events/11111111-1111-4111-8111-111111111111
+CapabilityBoundingSet=
+```
+
+Save this timer as `/etc/systemd/system/auditglance-journal-nginx.timer` as root.
+
+```ini
+[Unit]
+Description=Refresh the approved AuditGlance service lifecycle snapshot
+
+[Timer]
+OnActiveSec=1s
+OnUnitActiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl start auditglance-journal-nginx.service
+sudo systemctl enable --now auditglance-journal-nginx.timer
+sudo -u auditglance-weblogs head -n 5 /var/lib/auditglance-service-events/11111111-1111-4111-8111-111111111111/events.jsonl
+```
+
+A blank file means the exporter found no matching retained lifecycle events. Each successful run replaces the file atomically with up to 10,000 matching journal entries from the previous seven days. The host journal may retain less history. If export fails, the previous snapshot stays readable. Check `systemctl status auditglance-journal-nginx.service` and `systemctl list-timers auditglance-journal-nginx.timer` for exporter status.
+
+Add this stream to the locally reviewed v2 config, using the UUID of the corresponding existing installation scope in `scopeIds`. The scope must use `"kind": "installation"` and reference the installation UUID used above.
+
+```json
+{
+  "id": "22222222-2222-4222-8222-222222222222",
+  "label": "Nginx service lifecycle",
+  "path": "/var/lib/auditglance-service-events/11111111-1111-4111-8111-111111111111/events.jsonl",
+  "format": "service-jsonl",
+  "mode": "installation",
+  "scopeIds": ["33333333-3333-4333-8333-333333333333"],
+  "enabled": true
+}
+```
+
+Apply the reviewed config with `sudo auditglance-connector configure --file /path/to/approved-config.json`, then run `sudo auditglance-connector doctor` to verify file access. In Explorer, search the installation scope for Service logs across a period with a known lifecycle event. To disable the export, remove the stream from the reviewed config, reapply it and run `sudo systemctl disable --now auditglance-journal-nginx.timer`.
 
 ---
 
