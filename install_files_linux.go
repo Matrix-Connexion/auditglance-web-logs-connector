@@ -515,6 +515,13 @@ func upgradeHost(output, diagnostic io.Writer) error {
 	if err != nil {
 		return errors.New("cannot read the current connector binary")
 	}
+	files := []hostFile{{path: hostBinary, data: binary, mode: 0755}}
+	// An existing unit can carry the host administrator's approved access and hardening settings.
+	if _, err := os.Lstat(hostUnitPath); errors.Is(err, os.ErrNotExist) {
+		files = append(files, hostFile{path: hostUnitPath, data: hostServiceUnit, mode: 0644})
+	} else if err != nil {
+		return fmt.Errorf("cannot inspect the installed connector systemd unit: %w", err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	wasActive := hostCommand(ctx, "systemctl", "is-active", "--quiet", hostUnit) == nil
@@ -522,10 +529,6 @@ func upgradeHost(output, diagnostic io.Writer) error {
 		if err := hostCommand(ctx, "systemctl", "stop", hostUnit); err != nil {
 			return errors.New("cannot stop the connector service before upgrade")
 		}
-	}
-	files := []hostFile{
-		{path: hostBinary, data: binary, mode: 0755},
-		{path: hostUnitPath, data: hostServiceUnit, mode: 0644},
 	}
 	err = installFiles(files, func() error {
 		if err := hostCommand(ctx, "systemctl", "daemon-reload"); err != nil {

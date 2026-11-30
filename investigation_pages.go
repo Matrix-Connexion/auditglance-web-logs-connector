@@ -54,7 +54,7 @@ func snapshotBinding(job v2Job) string {
 // The worker sends the complete retained set to its local parent. Only a bounded
 // page leaves the host. The file includes aggregates and a fixed-size binding.
 func fitSnapshotRows(result v2Result) []scopedRow {
-	snapshot := investigationSnapshot{Binding: strings.Repeat("0", 64), Result: withoutFindings(result)}
+	snapshot := investigationSnapshot{Binding: strings.Repeat("0", 64), Result: snapshotResult(result)}
 	n := largestPrefix(min(len(result.Rows), snapshotRowLimit), func(n int) bool {
 		snapshot.Result.Rows = result.Rows[:n]
 		return encodedWithin(snapshot, snapshotByteLimit)
@@ -66,6 +66,12 @@ func withoutFindings(result v2Result) v2Result {
 	result.Findings = nil
 	result.FindingsEvaluated = false
 	result.FindingsLimited = false
+	return result
+}
+
+func snapshotResult(result v2Result) v2Result {
+	result = withoutFindings(result)
+	result.ClientIPRanking = nil
 	return result
 }
 
@@ -121,7 +127,7 @@ func firstInvestigationPage(dir string, job v2Job, full v2Result, now time.Time)
 	}
 	result := buildPage(full, 0, job.rowsRequested())
 	if result.Page.NextOffset != 0 {
-		snapshot := investigationSnapshot{Binding: snapshotBinding(job), Result: withoutFindings(full)}
+		snapshot := investigationSnapshot{Binding: snapshotBinding(job), Result: snapshotResult(full)}
 		if !job.InvestigateUntil.After(now) || saveSnapshot(dir, job.ID, *job.InvestigateUntil, snapshot, now) != nil {
 			result.Page.Total = len(result.Rows)
 			result.Page.NextOffset = 0
@@ -149,7 +155,7 @@ func continuedInvestigationPage(dir string, config Config, job v2Job, now time.T
 	if err != nil || strictJSON(data, &saved) != nil || saved.Binding != snapshotBinding(job) || job.Page.Offset >= len(saved.Result.Rows) {
 		return unavailable()
 	}
-	return buildPage(withoutFindings(saved.Result), job.Page.Offset, job.rowsRequested())
+	return buildPage(snapshotResult(saved.Result), job.Page.Offset, job.rowsRequested())
 }
 
 func snapshotDirectory(dir string, create bool) (string, error) {

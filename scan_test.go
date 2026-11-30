@@ -78,6 +78,91 @@ func TestScanReportsMissingCoverageAndRetainedWindow(t *testing.T) {
 	}
 }
 
+func TestSkippedRecordsAffectCoverageOnlyWhenTheyCouldBeInTheSearch(t *testing.T) {
+	const oldError = "2026/10/19 07:06:34 [error] 1#1: FastCGI sent in stderr: PHP message: PHP Fatal error: fixture\n"
+	const current = "2026/11/29 18:33:33 [error] 1#1: example error\n"
+	const trace = "Stack trace:\n#0 /fixture(3): example()\n#1 {main}\n"
+	filter := Filter{Kind: "error", From: at("2026-11-29T03:34:00Z"), To: at("2026-11-30T03:34:00Z")}
+
+	for _, test := range []struct {
+		name     string
+		file     string
+		rotation string
+		state    string
+	}{
+		{name: "older PHP trace", file: oldError + trace + current, state: "complete"},
+		{name: "PHP trace at inclusive start", file: oldError + strings.Replace(oldError, "2026/10/19 07:06:34", "2026/11/29 03:34:00", 1) + trace, state: "partial"},
+		{name: "older invalid severity", file: oldError + "2026/10/22 17:00:00 [invalid] 1#1: issue\n" + current, state: "complete"},
+		{name: "invalid severity at exclusive end", file: oldError + current + "2026/11/30 03:34:00 [invalid] 1#1: issue\n", state: "complete"},
+		{name: "invalid severity at inclusive start", file: oldError + "2026/11/29 03:34:00 [invalid] 1#1: issue\n" + current, state: "partial"},
+		{name: "unknown line between older entries", file: oldError + "unknown line\n" + oldError + current, state: "partial"},
+		{name: "trace after unrelated invalid line", file: oldError + "unknown line\n" + trace + current, state: "partial"},
+		{name: "frame without a trace header", file: oldError + "#0 unknown\n" + current, state: "partial"},
+		{name: "trace without a parent in the same file", file: current + oldError, rotation: trace, state: "partial"},
+		{name: "dated oversized older entry", file: oldError + "2026/10/22 17:00:00 [error] 1#1: " + strings.Repeat("x", 2*maxRecordBytes) + "\n" + current, state: "complete"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(logDir(t), "error.log")
+			writeLog(t, path, test.file)
+			if test.rotation != "" {
+				writeGzip(t, path+".1.gz", test.rotation)
+			}
+			legacy := scan(context.Background(), Config{Logs: []LogSource{{Path: path, Format: "nginx-error"}}}, time.UTC, filter, 100, maxScanBytes)
+			config := Config{
+				Version: 2,
+				Scopes:  []V2Scope{{ID: v2SiteA, Kind: "site"}},
+				Streams: []V2Stream{{ID: v2StreamID, Path: path, Format: "nginx-error", ScopeIDs: []string{v2SiteA}, Enabled: true}},
+			}
+			job := v2Job{Job: Job{Filter: filter}, Revision: v2Revision, ScopeIDs: []string{v2SiteA}}
+			scoped := scanV2(context.Background(), config, job, maxScanBytes)
+			reason := ""
+			if test.state == "partial" {
+				reason = "invalid_record"
+			}
+			if legacy.Matched != 1 || legacy.Status != test.state || legacy.Coverage[0].Reason != reason {
+				t.Errorf("legacy scanner got %s with %d matches and reason %q, want %s with one match and reason %q", legacy.Status, legacy.Matched, legacy.Coverage[0].Reason, test.state, reason)
+			}
+			if scoped.Matched != 1 || scoped.Status != test.state || scoped.Coverage[0].Reason != reason {
+				t.Errorf("scoped scanner got %s with %d matches and reason %q, want %s with one match and reason %q", scoped.Status, scoped.Matched, scoped.Coverage[0].Reason, test.state, reason)
+			}
+			if scoped.Coverage[0].From == nil || !scoped.Coverage[0].From.Equal(at("2026-10-19T07:06:34Z")) {
+				t.Errorf("the displayed file extent should still include the old readable entry: %+v", scoped.Coverage[0])
+			}
+		})
+	}
+}
+
+func TestSkippedRecordTimeRequiresAnUnambiguousFormatTimestamp(t *testing.T) {
+	newYork, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name      string
+		format    string
+		record    string
+		zone      *time.Location
+		truncated bool
+		want      time.Time
+	}{
+		{"combined timezone", "apache-access", "192.0.2.1 - - [01/Dec/2025:17:00:00 +0800] incomplete", time.UTC, false, at("2025-12-01T09:00:00Z")},
+		{"vhost timestamp", "nginx-vhost-access", "example.test 192.0.2.1 - - [01/Dec/2025:09:00:00 +0000] incomplete", time.UTC, false, at("2025-12-01T09:00:00Z")},
+		{"Apache error timestamp", "apache-error", "[Mon Dec 01 09:00:00.305678 2025] [proxy:unknown] incomplete", time.UTC, false, at("2025-12-01T09:00:00.305678Z")},
+		{"Caddy timestamp", "caddy-error", `{"ts":1764579600,"level":"unknown"}`, time.UTC, false, at("2025-12-01T09:00:00Z")},
+		{"truncated JSON", "caddy-error", `{"ts":1764579600}`, time.UTC, true, time.Time{}},
+		{"conflicting auth timestamps", "auth-jsonl", `{"at":"2025-12-01T09:00:00Z","timestamp":"2025-12-01T11:00:00Z"}`, time.UTC, false, time.Time{}},
+		{"service timestamp", "service-jsonl", `{"timestamp":"2025-12-01T09:00:00Z","event":"unknown"}`, time.UTC, false, at("2025-12-01T09:00:00Z")},
+		{"ambiguous wall time", "nginx-error", "2026/11/01 01:30:00 [unknown] 1#1: incomplete", newYork, false, time.Time{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got := logRecordTime(test.format, []byte(test.record), test.zone, test.truncated)
+			if !got.Equal(test.want) {
+				t.Errorf("timestamp = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
 func TestParseSupportedLogFormats(t *testing.T) {
 	tests := []struct {
 		format string

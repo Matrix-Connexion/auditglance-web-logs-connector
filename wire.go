@@ -1,53 +1,80 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"regexp"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
-	protocolVersion = 1
-	maxScanBytes    = 64 << 20
-	maxResultBytes  = 4 << 20
-	standardRows    = 200
-	maxRows         = 5000
-	scanDuration    = 15 * time.Second
-	maxJobTTL       = 2 * time.Minute
+	protocolVersion            = 1
+	maxScanBytes               = 64 << 20
+	maxResultBytes             = 4 << 20
+	standardRows               = 200
+	maxRows                    = 5000
+	scanDuration               = 15 * time.Second
+	maxJobTTL                  = 2 * time.Minute
+	maxErrorMessagePhraseRunes = 100
 )
 
 var idPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 type Filter struct {
-	From        time.Time `json:"from"`
-	To          time.Time `json:"to"`
-	IP          string    `json:"ip,omitempty"`
-	Kind        string    `json:"kind,omitempty"`
-	Path        string    `json:"path,omitempty"`
-	PathPrefix  string    `json:"pathPrefix,omitempty"`
-	Method      string    `json:"method,omitempty"`
-	Status      int       `json:"status,omitempty"`
-	StatusClass string    `json:"statusClass,omitempty"`
-	Severity    string    `json:"severity,omitempty"`
-	Crawler     string    `json:"crawler,omitempty"`
-	Outcome     string    `json:"outcome,omitempty"`
+	From                 time.Time          `json:"from"`
+	To                   time.Time          `json:"to"`
+	IP                   string             `json:"ip,omitempty"`
+	Kind                 string             `json:"kind,omitempty"`
+	Path                 string             `json:"path,omitempty"`
+	PathPrefix           string             `json:"pathPrefix,omitempty"`
+	Method               string             `json:"method,omitempty"`
+	Status               int                `json:"status,omitempty"`
+	StatusClass          string             `json:"statusClass,omitempty"`
+	Severity             string             `json:"severity,omitempty"`
+	Crawler              string             `json:"crawler,omitempty"`
+	Outcome              string             `json:"outcome,omitempty"`
+	ErrorMessageContains errorMessagePhrase `json:"errorMessageContains,omitempty"`
+}
+
+type errorMessagePhrase string
+
+func (phrase *errorMessagePhrase) UnmarshalJSON(data []byte) error {
+	var value string
+	if !utf8.Valid(data) || json.Unmarshal(data, &value) != nil || strings.IndexFunc(value, func(r rune) bool { return !unicode.IsGraphic(r) }) >= 0 {
+		return errors.New("invalid error message phrase")
+	}
+	value = strings.TrimSpace(value)
+	if value == "" || utf8.RuneCountInString(value) > maxErrorMessagePhraseRunes {
+		return errors.New("invalid error message phrase length")
+	}
+	*phrase = errorMessagePhrase(value)
+	return nil
+}
+
+type filterCapabilities struct {
+	serviceEvents      bool
+	errorMessageSearch bool
 }
 
 func (filter Filter) validate() error {
-	return filter.validateVersion(false)
+	return filter.validateVersion(filterCapabilities{})
 }
 
-func (filter Filter) validateVersion(service bool) error {
+func (filter Filter) validateVersion(capabilities filterCapabilities) error {
 	if filter.From.IsZero() || !filter.From.Before(filter.To) || filter.To.Sub(filter.From) > 7*24*time.Hour {
 		return errors.New("invalid search window")
 	}
 	if filter.IP != "" && normalizedIP(filter.IP) != filter.IP {
 		return errors.New("invalid exact IP filter")
 	}
-	if filter.Kind != "" && filter.Kind != "access" && filter.Kind != "error" && filter.Kind != "auth" && !(service && filter.Kind == "service") {
+	if filter.Kind != "" && filter.Kind != "access" && filter.Kind != "error" && filter.Kind != "auth" && !(capabilities.serviceEvents && filter.Kind == "service") {
 		return errors.New("invalid event kind filter")
+	}
+	if filter.ErrorMessageContains != "" && (!capabilities.errorMessageSearch || filter.Kind != "error") {
+		return errors.New("error message phrase requires a scoped error search")
 	}
 	if filter.Path != "" && !validFilterPath(filter.Path) {
 		return errors.New("invalid exact path filter")
@@ -110,8 +137,12 @@ func validFilterPath(path string) bool {
 		}) < 0
 }
 
+func (filter Filter) includesTime(at time.Time) bool {
+	return !at.Before(filter.From) && at.Before(filter.To)
+}
+
 func (filter Filter) matches(row Row) bool {
-	return !row.At.Before(filter.From) && row.At.Before(filter.To) &&
+	return filter.includesTime(row.At) &&
 		(filter.IP == "" || row.IP == filter.IP) &&
 		(filter.Kind == "" || row.Kind == filter.Kind) &&
 		(filter.Path == "" || row.Path == filter.Path) &&
@@ -133,10 +164,10 @@ type Job struct {
 }
 
 func (job Job) validate(sourceID string, now time.Time) error {
-	return job.validateVersion(sourceID, now, false)
+	return job.validateVersion(sourceID, now, filterCapabilities{})
 }
 
-func (job Job) validateVersion(sourceID string, now time.Time, service bool) error {
+func (job Job) validateVersion(sourceID string, now time.Time, capabilities filterCapabilities) error {
 	if !idPattern.MatchString(job.ID) || job.SourceID != sourceID {
 		return errors.New("invalid job identity")
 	}
@@ -146,7 +177,7 @@ func (job Job) validateVersion(sourceID string, now time.Time, service bool) err
 	if job.RowLimit != nil && (*job.RowLimit < 1 || *job.RowLimit > maxRows) {
 		return errors.New("row limit is outside the accepted range")
 	}
-	return job.Filter.validateVersion(service)
+	return job.Filter.validateVersion(capabilities)
 }
 
 func (job Job) rowsRequested() int {

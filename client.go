@@ -69,7 +69,7 @@ func (client connectorClient) post(ctx context.Context, base string, path string
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json")
 	if path == "/v2/connector/poll" {
-		request.Header.Set("X-AuditGlance-Features", "investigations-v1")
+		request.Header.Set("X-AuditGlance-Features", "investigations-v1, error-message-search-v1, client-ip-ranking-v1")
 	}
 	response, err := client.http.Do(request)
 	if err != nil {

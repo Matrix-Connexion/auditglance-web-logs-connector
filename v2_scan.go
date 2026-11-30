@@ -6,20 +6,40 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"slices"
 	"time"
 )
+
+const clientIPGroup = "client_ip"
+
+type scanGroup string
+
+func (group *scanGroup) UnmarshalJSON(data []byte) error {
+	var value string
+	if err := json.Unmarshal(data, &value); err != nil || value != clientIPGroup {
+		return errors.New("invalid scoped job group")
+	}
+	*group = scanGroup(value)
+	return nil
+}
 
 type v2Job struct {
 	Job
 	Revision         string       `json:"revision"`
 	ScopeIDs         []string     `json:"scopeIds"`
+	GroupBy          scanGroup    `json:"groupBy,omitempty"`
 	InvestigateUntil *time.Time   `json:"investigateUntil,omitempty"`
 	Page             *pageRequest `json:"page,omitempty"`
 }
 
+func (job v2Job) ranksClientIPs() bool {
+	return job.GroupBy == clientIPGroup && job.Filter.Kind == "access" && job.Page == nil
+}
+
 func (job v2Job) validate(config Config, revision string, source string, now time.Time) error {
-	if err := job.Job.validateVersion(source, now, job.InvestigateUntil != nil); err != nil {
+	capabilities := filterCapabilities{serviceEvents: job.InvestigateUntil != nil, errorMessageSearch: true}
+	if err := job.Job.validateVersion(source, now, capabilities); err != nil {
 		return err
 	}
 	if !idPattern.MatchString(job.SourceID) || job.Revision != revision || !idPattern.MatchString(job.Revision) ||
@@ -31,6 +51,9 @@ func (job v2Job) validate(config Config, revision string, source string, now tim
 	}
 	if job.Page != nil && (job.InvestigateUntil == nil || !idPattern.MatchString(job.Page.ParentJobID) || job.Page.ParentJobID == job.ID || job.Page.Offset <= 0 || job.Page.Offset >= snapshotRowLimit) {
 		return errors.New("invalid investigation page")
+	}
+	if job.GroupBy != "" && !job.ranksClientIPs() {
+		return errors.New("client IP ranking requires a primary access search")
 	}
 	known := make(map[string]bool, len(config.Scopes))
 	for _, scope := range config.Scopes {
@@ -60,10 +83,11 @@ type scopedCoverage struct {
 }
 
 type v2Result struct {
-	Page              *resultPage `json:"page,omitempty"`
-	Findings          []finding   `json:"findings,omitempty"`
-	FindingsEvaluated bool        `json:"findingsEvaluated,omitempty"`
-	FindingsLimited   bool        `json:"findingsLimited,omitempty"`
+	Page              *resultPage      `json:"page,omitempty"`
+	Findings          []finding        `json:"findings,omitempty"`
+	FindingsEvaluated bool             `json:"findingsEvaluated,omitempty"`
+	FindingsLimited   bool             `json:"findingsLimited,omitempty"`
+	ClientIPRanking   *clientIPRanking `json:"clientIpRanking,omitempty"`
 	Result
 	Revision string           `json:"revision"`
 	Rows     []scopedRow      `json:"rows"`
@@ -136,6 +160,9 @@ func selectedV2Scopes(config Config, job v2Job) map[string]*selectedScope {
 
 func unavailableV2Result(config Config, job v2Job, reason string) v2Result {
 	result := emptyV2Result(job.Revision)
+	if job.ranksClientIPs() {
+		result.ClientIPRanking = unavailableClientIPRanking()
+	}
 	selected := selectedV2Scopes(config, job)
 	for _, scopeID := range job.ScopeIDs {
 		if scope := selected[scopeID]; scope != nil {
@@ -149,21 +176,29 @@ func unavailableV2Result(config Config, job v2Job, reason string) v2Result {
 }
 
 type scopedScan struct {
-	findings *findingCollector
-	filter   Filter
-	limit    int
-	budget   *scanBudget
-	counts   rowCounts
-	newest   scopedRowHeap
-	selected map[string]*selectedScope
+	findings     *findingCollector
+	filter       Filter
+	errorMessage *regexp.Regexp
+	limit        int
+	budget       *scanBudget
+	counts       rowCounts
+	clientIPs    *clientIPCounts
+	newest       scopedRowHeap
+	selected     map[string]*selectedScope
 }
 
 func scanV2(ctx context.Context, config Config, job v2Job, bytes int64) v2Result {
 	search := scopedScan{filter: job.Filter, limit: job.rowsRequested(), counts: newRowCounts(),
 		selected: selectedV2Scopes(config, job), budget: &scanBudget{ctx: ctx, remaining: bytes, seenFiles: make(map[fileIdentity]bool)}}
+	if phrase := job.Filter.ErrorMessageContains; phrase != "" {
+		search.errorMessage = regexp.MustCompile("(?i)" + regexp.QuoteMeta(string(phrase)))
+	}
 	if job.InvestigateUntil != nil {
 		search.findings = newFindingCollector()
 		search.limit = snapshotRowLimit
+	}
+	if job.ranksClientIPs() {
+		search.clientIPs = &clientIPCounts{byAddress: make(map[string]int)}
 	}
 	approvedHosts := make(map[string][]string, len(config.Scopes))
 	for _, scope := range config.Scopes {
@@ -205,6 +240,9 @@ func scanV2(ctx context.Context, config Config, job v2Job, bytes int64) v2Result
 		result.Status = "partial"
 	}
 	search.counts.apply(&result.Result)
+	if search.clientIPs != nil {
+		result.ClientIPRanking = search.clientIPs.result(result.Status)
+	}
 	result.ScannedBytes = bytes - search.budget.remaining
 	result.Rows = append(result.Rows, search.newest...)
 	slices.SortFunc(result.Rows, compareScopedRows)
@@ -256,28 +294,34 @@ func (search *scopedScan) scanStream(stream V2Stream, approvedHosts map[string][
 	if stream.Format == "service-jsonl" {
 		serviceWindowEnd = search.filter.To
 	}
-	scanSourceFiles(budget, stream.Path, &fileState, serviceWindowEnd, func(record []byte) bool {
+	scanSourceFiles(budget, stream.Path, &fileState, search.filter, serviceWindowEnd, func(record []byte, truncated bool) recordObservation {
+		if truncated {
+			if stream.Envelope == "docker-json" {
+				return recordObservation{skipped: true}
+			}
+			return skippedLogRecord(stream.Format, record, location, true)
+		}
 		if stream.Envelope == "docker-json" {
 			inner, matched, ok := unwrapDockerJSON(record, stream.DockerStream)
 			if !ok {
-				return false
+				return recordObservation{skipped: true}
 			}
 			if !matched || len(inner) == 0 {
-				return true
+				return recordObservation{}
 			}
 			record = inner
 		}
 		row, host, ok := parseV2Record(stream.Format, record, location)
 		if !ok {
-			return false
+			return skippedLogRecord(stream.Format, record, location, false)
 		}
 		scopeID := stream.ScopeIDs[0]
 		if stream.Mode == "host" {
 			if host == "" {
-				if !row.At.Before(search.filter.From) && row.At.Before(search.filter.To) {
+				if search.filter.includesTime(row.At) {
 					unattributed = true
 				}
-				return true
+				return recordObservation{}
 			}
 			scopeID = hosts[host]
 		}
@@ -286,7 +330,7 @@ func (search *scopedScan) scanStream(stream V2Stream, approvedHosts map[string][
 			row.ScopeID, row.StreamID = scopeID, stream.ID
 			search.add(row)
 		}
-		return true
+		return readLogRecord(stream.Format, record, location)
 	})
 	for id, streamState := range observed {
 		combined := search.selected[id].states[stream.kind()]
@@ -309,10 +353,13 @@ func (search *scopedScan) add(row scopedRow) {
 	if !search.selected[row.ScopeID].pathPolicy.permits(row.Path) {
 		row.Path = ""
 	}
-	if !search.filter.matches(row.Row) {
+	if !search.filter.matches(row.Row) || (search.errorMessage != nil && (row.Kind != "error" || !search.errorMessage.MatchString(row.Message))) {
 		return
 	}
 	search.counts.add(row.Row)
+	if search.clientIPs != nil {
+		search.clientIPs.add(row.IP)
+	}
 	row.ordinal = search.counts.matched
 	if search.findings != nil {
 		search.findings.add(row)

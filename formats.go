@@ -105,11 +105,13 @@ func parseCaddyWithHost(format string, record []byte) (scopedRow, string, bool) 
 			Headers  map[string][]string `json:"headers"`
 		} `json:"request"`
 	}
-	if json.Unmarshal(record, &entry) != nil || entry.Timestamp == nil || *entry.Timestamp < 0 || *entry.Timestamp >= 253402300800 {
+	if json.Unmarshal(record, &entry) != nil {
 		return scopedRow{}, "", false
 	}
-	seconds, fraction := math.Modf(*entry.Timestamp)
-	at := time.Unix(int64(seconds), int64(math.Round(fraction*1e9))).UTC()
+	at := caddyRecordTime(entry.Timestamp)
+	if at.IsZero() {
+		return scopedRow{}, "", false
+	}
 	row := scopedRow{Row: Row{At: at, Kind: "error", Severity: severity(entry.Level)}}
 	if format == "caddy-access" {
 		if entry.Request == nil {
@@ -173,12 +175,20 @@ func parseCaddyWithHost(format string, record []byte) (scopedRow, string, bool) 
 	return row, host, true
 }
 
+func caddyRecordTime(timestamp *float64) time.Time {
+	if timestamp == nil || *timestamp < 0 || *timestamp >= 253402300800 {
+		return time.Time{}
+	}
+	seconds, fraction := math.Modf(*timestamp)
+	return time.Unix(int64(seconds), int64(math.Round(fraction*1e9))).UTC()
+}
+
 func parseCombined(line string) (Row, bool) {
 	fields := combinedLine.FindStringSubmatch(line)
 	if fields == nil {
 		return Row{}, false
 	}
-	at, err := time.Parse("02/Jan/2006:15:04:05 -0700", fields[2])
+	at, err := time.Parse(combinedTimeLayout, fields[2])
 	if err != nil || !validEventTime(at) {
 		return Row{}, false
 	}
@@ -202,7 +212,7 @@ func parseNginxErrorWithZone(line string, location *time.Location, requireUnique
 	if fields == nil {
 		return Row{}, false
 	}
-	at, err := parseWallTime("2006/01/02 15:04:05", fields[1], location, requireUnique)
+	at, err := parseWallTime(nginxErrorTimeLayout, fields[1], location, requireUnique)
 	level := severity(fields[2])
 	if err != nil || !validEventTime(at) || level == "" {
 		return Row{}, false
@@ -233,7 +243,7 @@ func parseApacheErrorWithZone(line string, location *time.Location, requireUniqu
 	if fields == nil {
 		return Row{}, false
 	}
-	at, err := parseWallTime("Mon Jan _2 15:04:05 2006", fields[1], location, requireUnique)
+	at, err := parseWallTime(apacheErrorTimeLayout, fields[1], location, requireUnique)
 	level := severity(fields[2])
 	if err != nil || !validEventTime(at) || level == "" {
 		return Row{}, false

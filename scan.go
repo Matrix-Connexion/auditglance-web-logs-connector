@@ -232,10 +232,10 @@ func (counts *rowCounts) apply(result *Result) {
 }
 
 func (search *searchScan) scanSource(source LogSource, location *time.Location, state *scanState) {
-	scanSourceFiles(search.budget, source.Path, state, time.Time{}, search.consumeRecords(source.Format, location, state))
+	scanSourceFiles(search.budget, source.Path, state, search.filter, time.Time{}, search.consumeRecords(source.Format, location, state))
 }
 
-func scanSourceFiles(budget *scanBudget, sourcePath string, state *scanState, serviceWindowEnd time.Time, consume func([]byte) bool) {
+func scanSourceFiles(budget *scanBudget, sourcePath string, state *scanState, filter Filter, serviceWindowEnd time.Time, consume recordReader) {
 	if err := budget.check(); err != nil {
 		state.note(scanErrorReason(err))
 		return
@@ -252,7 +252,7 @@ func scanSourceFiles(budget *scanBudget, sourcePath string, state *scanState, se
 	if !serviceWindowEnd.IsZero() {
 		// Service exports replace the complete snapshot. The validated open inode
 		// supplies both records and the cutoff even when a refresh renames a new file over it.
-		if err := scanLogFile(budget, root, active, state, consume); err != nil {
+		if err := scanLogFile(budget, root, active, state, filter, consume); err != nil {
 			state.note(scanErrorReason(err))
 		} else if serviceWindowEnd.After(active.modified()) {
 			state.note("retention_window")
@@ -277,7 +277,7 @@ func scanSourceFiles(budget *scanBudget, sourcePath string, state *scanState, se
 			continue
 		}
 		remaining := budget.remaining
-		err := scanLogFile(budget, root, candidate, state, consume)
+		err := scanLogFile(budget, root, candidate, state, filter, consume)
 		if err == nil || budget.remaining < remaining {
 			visited = append(visited, candidate.info)
 		}
@@ -431,17 +431,21 @@ func isRotation(base string, name string) bool {
 }
 
 func (search *searchScan) scanFile(root *os.Root, candidate logCandidate, format string, location *time.Location, state *scanState) error {
-	return scanLogFile(search.budget, root, candidate, state, search.consumeRecords(format, location, state))
+	return scanLogFile(search.budget, root, candidate, state, search.filter, search.consumeRecords(format, location, state))
 }
 
-func (search *searchScan) consumeRecords(format string, location *time.Location, state *scanState) func([]byte) bool {
-	return func(record []byte) bool {
-		row, ok := parseRecord(format, record, location)
-		if ok {
-			state.noteTime(row.At)
-			search.add(row)
+func (search *searchScan) consumeRecords(format string, location *time.Location, state *scanState) recordReader {
+	return func(record []byte, truncated bool) recordObservation {
+		if truncated {
+			return skippedLogRecord(format, record, location, true)
 		}
-		return ok
+		row, ok := parseRecord(format, record, location)
+		if !ok {
+			return skippedLogRecord(format, record, location, false)
+		}
+		state.noteTime(row.At)
+		search.add(row)
+		return readLogRecord(format, record, location)
 	}
 }
 
@@ -466,7 +470,7 @@ func openLogFile(root *os.Root, candidate logCandidate) (*os.File, os.FileInfo, 
 	return file, after, nil
 }
 
-func scanLogFile(budget *scanBudget, root *os.Root, candidate logCandidate, state *scanState, consume func([]byte) bool) error {
+func scanLogFile(budget *scanBudget, root *os.Root, candidate logCandidate, state *scanState, filter Filter, consume recordReader) error {
 	file, after, err := openLogFile(root, candidate)
 	if err != nil {
 		return err
@@ -493,17 +497,41 @@ func scanLogFile(budget *scanBudget, root *os.Root, candidate logCandidate, stat
 	}
 	state.started = true
 	reader := bufio.NewReaderSize(budgetReader{budget: budget, source: stream}, maxRecordBytes)
+	var traceAt time.Time
+	traceStarted := false
+	observe := func(record []byte, truncated bool) {
+		entry := consume(record, truncated)
+		switch entry.trace {
+		case phpErrorEntry:
+			traceAt, traceStarted = entry.at, false
+		case phpTraceStart:
+			entry.at, traceStarted = traceAt, !traceAt.IsZero()
+		case phpTraceLine:
+			if traceStarted {
+				entry.at = traceAt
+			} else {
+				traceAt = time.Time{}
+			}
+		default:
+			traceAt, traceStarted = time.Time{}, false
+		}
+		if entry.skipped && (entry.at.IsZero() || filter.includesTime(entry.at)) {
+			state.note("invalid_record")
+		}
+	}
 	discarded := false
 	for {
 		record, err := reader.ReadSlice('\n')
 		if errors.Is(err, bufio.ErrBufferFull) {
-			state.note("invalid_record")
+			if !discarded {
+				observe(record, true)
+			}
 			discarded = true
 			continue
 		}
 		record = bytes.TrimRight(record, "\r\n")
-		if !discarded && len(record) > 0 && (err == nil || errors.Is(err, io.EOF)) && !consume(record) {
-			state.note("invalid_record")
+		if !discarded && len(record) > 0 && (err == nil || errors.Is(err, io.EOF)) {
+			observe(record, false)
 		}
 		discarded = false
 		if errors.Is(err, io.EOF) {

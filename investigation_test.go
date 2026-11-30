@@ -464,14 +464,14 @@ func TestServiceSnapshotKeepsOpenedExportWhenReplacedDuringScan(t *testing.T) {
 	var seen []string
 	state := scanState{}
 	budget := &scanBudget{ctx: context.Background(), remaining: maxScanBytes}
-	scanSourceFiles(budget, path, &state, end, func(row []byte) bool {
+	scanSourceFiles(budget, path, &state, Filter{From: before, To: end}, end, func(row []byte, _ bool) recordObservation {
 		if len(seen) == 0 {
 			if err := os.Rename(staged, path); err != nil {
 				t.Fatal(err)
 			}
 		}
 		seen = append(seen, string(row))
-		return true
+		return recordObservation{}
 	})
 	if !slices.Equal(seen, []string{"old row one", "old row two"}) || state.reason != "retention_window" {
 		t.Fatalf("mixed or invalidated open export %q with reason %q", seen, state.reason)
