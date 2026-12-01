@@ -72,6 +72,7 @@ func withoutFindings(result v2Result) v2Result {
 func snapshotResult(result v2Result) v2Result {
 	result = withoutFindings(result)
 	result.ClientIPRanking = nil
+	result.TrafficBreakdown = nil
 	return result
 }
 

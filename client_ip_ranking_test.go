@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-func decodeClientIPGroup(t *testing.T, original v2Job, group string) (v2Job, error) {
+func decodeGroupedV2Job(t *testing.T, original v2Job, group string) (v2Job, error) {
 	t.Helper()
 	data, err := json.Marshal(struct {
 		v2Job
@@ -29,7 +29,7 @@ func decodeClientIPGroup(t *testing.T, original v2Job, group string) (v2Job, err
 
 func clientIPRankingJob(t *testing.T, requestedRows int) v2Job {
 	t.Helper()
-	job, err := decodeClientIPGroup(t, negotiationJob("access", requestedRows), `"client_ip"`)
+	job, err := decodeGroupedV2Job(t, negotiationJob("access", requestedRows), `"client_ip"`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +175,7 @@ alpha.example 192.0.2.8 - - [01/Dec/2025:09:00:01 +0000] "GET /public HTTP/1.1" 
 	config := hostFixture(path)
 	config.StateDir = t.TempDir()
 	ordinary := negotiationJob("access", 1)
-	ranked, err := decodeClientIPGroup(t, ordinary, `"client_ip"`)
+	ranked, err := decodeGroupedV2Job(t, ordinary, `"client_ip"`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +230,7 @@ func TestV2ClientIPGroupingRequiresAValidScopedPrimaryAccessJob(t *testing.T) {
 			if test.change != nil {
 				test.change(&candidate)
 			}
-			job, err := decodeClientIPGroup(t, candidate, test.group)
+			job, err := decodeGroupedV2Job(t, candidate, test.group)
 			if err == nil {
 				err = job.validate(hostFixture(""), v2Revision, v2InstallID, time.Now())
 			}

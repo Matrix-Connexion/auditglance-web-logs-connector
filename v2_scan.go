@@ -11,13 +11,16 @@ import (
 	"time"
 )
 
-const clientIPGroup = "client_ip"
+const (
+	clientIPGroup = "client_ip"
+	trafficGroup  = "traffic"
+)
 
 type scanGroup string
 
 func (group *scanGroup) UnmarshalJSON(data []byte) error {
 	var value string
-	if err := json.Unmarshal(data, &value); err != nil || value != clientIPGroup {
+	if err := json.Unmarshal(data, &value); err != nil || (value != clientIPGroup && value != trafficGroup) {
 		return errors.New("invalid scoped job group")
 	}
 	*group = scanGroup(value)
@@ -37,6 +40,10 @@ func (job v2Job) ranksClientIPs() bool {
 	return job.GroupBy == clientIPGroup && job.Filter.Kind == "access" && job.Page == nil
 }
 
+func (job v2Job) breaksDownTraffic() bool {
+	return job.GroupBy == trafficGroup && job.Filter.Kind == "access" && job.Page == nil
+}
+
 func (job v2Job) validate(config Config, revision string, source string, now time.Time) error {
 	capabilities := filterCapabilities{serviceEvents: job.InvestigateUntil != nil, errorMessageSearch: true}
 	if err := job.Job.validateVersion(source, now, capabilities); err != nil {
@@ -52,8 +59,8 @@ func (job v2Job) validate(config Config, revision string, source string, now tim
 	if job.Page != nil && (job.InvestigateUntil == nil || !idPattern.MatchString(job.Page.ParentJobID) || job.Page.ParentJobID == job.ID || job.Page.Offset <= 0 || job.Page.Offset >= snapshotRowLimit) {
 		return errors.New("invalid investigation page")
 	}
-	if job.GroupBy != "" && !job.ranksClientIPs() {
-		return errors.New("client IP ranking requires a primary access search")
+	if job.GroupBy != "" && !(job.ranksClientIPs() || job.breaksDownTraffic()) {
+		return errors.New("scoped aggregation requires a primary access search")
 	}
 	known := make(map[string]bool, len(config.Scopes))
 	for _, scope := range config.Scopes {
@@ -83,11 +90,12 @@ type scopedCoverage struct {
 }
 
 type v2Result struct {
-	Page              *resultPage      `json:"page,omitempty"`
-	Findings          []finding        `json:"findings,omitempty"`
-	FindingsEvaluated bool             `json:"findingsEvaluated,omitempty"`
-	FindingsLimited   bool             `json:"findingsLimited,omitempty"`
-	ClientIPRanking   *clientIPRanking `json:"clientIpRanking,omitempty"`
+	Page              *resultPage       `json:"page,omitempty"`
+	Findings          []finding         `json:"findings,omitempty"`
+	FindingsEvaluated bool              `json:"findingsEvaluated,omitempty"`
+	FindingsLimited   bool              `json:"findingsLimited,omitempty"`
+	ClientIPRanking   *clientIPRanking  `json:"clientIpRanking,omitempty"`
+	TrafficBreakdown  *trafficBreakdown `json:"trafficBreakdown,omitempty"`
 	Result
 	Revision string           `json:"revision"`
 	Rows     []scopedRow      `json:"rows"`
@@ -163,6 +171,9 @@ func unavailableV2Result(config Config, job v2Job, reason string) v2Result {
 	if job.ranksClientIPs() {
 		result.ClientIPRanking = unavailableClientIPRanking()
 	}
+	if job.breaksDownTraffic() {
+		result.TrafficBreakdown = unavailableTrafficBreakdown()
+	}
 	selected := selectedV2Scopes(config, job)
 	for _, scopeID := range job.ScopeIDs {
 		if scope := selected[scopeID]; scope != nil {
@@ -183,6 +194,7 @@ type scopedScan struct {
 	budget       *scanBudget
 	counts       rowCounts
 	clientIPs    *clientIPCounts
+	traffic      *trafficCollector
 	newest       scopedRowHeap
 	selected     map[string]*selectedScope
 }
@@ -200,6 +212,9 @@ func scanV2(ctx context.Context, config Config, job v2Job, bytes int64) v2Result
 	if job.ranksClientIPs() {
 		search.clientIPs = &clientIPCounts{byAddress: make(map[string]int)}
 	}
+	if job.breaksDownTraffic() {
+		search.traffic = newTrafficCollector()
+	}
 	approvedHosts := make(map[string][]string, len(config.Scopes))
 	for _, scope := range config.Scopes {
 		approvedHosts[scope.ID] = scope.Hosts
@@ -211,6 +226,7 @@ func scanV2(ctx context.Context, config Config, job v2Job, bytes int64) v2Result
 	}
 	result := emptyV2Result(job.Revision)
 	available, complete := 0, 0
+	pathsReadable := false
 	for _, scopeID := range job.ScopeIDs {
 		scope := search.selected[scopeID]
 		if scope == nil {
@@ -230,6 +246,7 @@ func scanV2(ctx context.Context, config Config, job v2Job, bytes int64) v2Result
 			}
 			if coverage.Status != "unavailable" {
 				available++
+				pathsReadable = pathsReadable || len(scope.pathPolicy.visible) > 0
 			}
 		}
 	}
@@ -242,6 +259,9 @@ func scanV2(ctx context.Context, config Config, job v2Job, bytes int64) v2Result
 	search.counts.apply(&result.Result)
 	if search.clientIPs != nil {
 		result.ClientIPRanking = search.clientIPs.result(result.Status)
+	}
+	if search.traffic != nil {
+		result.TrafficBreakdown = search.traffic.result(result, job.Filter, pathsReadable)
 	}
 	result.ScannedBytes = bytes - search.budget.remaining
 	result.Rows = append(result.Rows, search.newest...)
@@ -359,6 +379,9 @@ func (search *scopedScan) add(row scopedRow) {
 	search.counts.add(row.Row)
 	if search.clientIPs != nil {
 		search.clientIPs.add(row.IP)
+	}
+	if search.traffic != nil {
+		search.traffic.add(row.Row)
 	}
 	row.ordinal = search.counts.matched
 	if search.findings != nil {
