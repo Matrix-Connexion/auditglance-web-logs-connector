@@ -2,7 +2,7 @@
 
 FROM golang:1.24-alpine AS builder
 WORKDIR /src
-COPY go.mod ./
+COPY go.mod go.sum ./
 COPY *.go ./
 COPY auditglance-web-logs-connector.service ./
 ARG VERSION=0.3.0

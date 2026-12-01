@@ -58,6 +58,7 @@ type scopeSummary struct {
 	Label          string `json:"label"`
 	Kind           string `json:"kind"`
 	RequestPaths   string `json:"requestPaths"`
+	DailyTraffic   bool   `json:"dailyTraffic,omitempty"`
 }
 
 type streamSummary struct {
@@ -94,7 +95,7 @@ func configurationSummary(config Config, revision string) v2Configuration {
 			requestPaths = "restricted"
 		}
 		summary.Scopes = append(summary.Scopes, scopeSummary{ID: scope.ID, InstallationID: scope.InstallationID,
-			Label: scope.Label, Kind: scope.Kind, RequestPaths: requestPaths})
+			Label: scope.Label, Kind: scope.Kind, RequestPaths: requestPaths, DailyTraffic: scope.DailyTraffic})
 	}
 	for _, stream := range config.Streams {
 		readiness := "disabled"
@@ -110,9 +111,11 @@ func configurationSummary(config Config, revision string) v2Configuration {
 type v2PollState struct {
 	revision    string
 	nextSummary time.Time
+	idle        bool
 }
 
 func (state *v2PollState) poll(ctx context.Context, cfg Config, client connectorClient) (*v2Job, error) {
+	state.idle = false
 	if !time.Now().Before(state.nextSummary) {
 		if cfg.StateDir != "" {
 			if err := cleanInvestigationStore(cfg.StateDir, time.Now(), 0); err != nil {
@@ -142,8 +145,8 @@ func (state *v2PollState) poll(ctx context.Context, cfg Config, client connector
 		return nil, err
 	}
 	var reply struct {
-		Version int    `json:"version"`
-		Job     *v2Job `json:"job"`
+		Version int             `json:"version"`
+		Job     json.RawMessage `json:"job"`
 	}
 	pollCtx, cancel := context.WithDeadline(ctx, state.nextSummary)
 	defer cancel()
@@ -162,7 +165,12 @@ func (state *v2PollState) poll(ctx context.Context, cfg Config, client connector
 	if reply.Version != scopedVersion {
 		return nil, errors.New("unsupported scoped connector protocol version")
 	}
-	return reply.Job, nil
+	var job *v2Job
+	if strictJSON(reply.Job, &job) != nil {
+		return nil, errors.New("invalid scoped connector job reply")
+	}
+	state.idle = job == nil
+	return job, nil
 }
 
 func processV2Job(ctx context.Context, config Config, client connectorClient, state *localState, source string, revision string, job v2Job) error {

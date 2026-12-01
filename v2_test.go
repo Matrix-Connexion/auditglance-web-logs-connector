@@ -152,7 +152,7 @@ func TestV2PollResyncsWithoutLegacyFallback(t *testing.T) {
 			syncCalls.Add(1)
 			w.Write([]byte(`{"version":2}`))
 		case "/v2/connector/poll":
-			if r.Header.Get("X-AuditGlance-Features") != "investigations-v1, error-message-search-v1, client-ip-ranking-v1, traffic-breakdown-v1" {
+			if r.Header.Get("X-AuditGlance-Features") != "investigations-v1, error-message-search-v1, client-ip-ranking-v1, traffic-breakdown-v1, manual-analytics-v1" {
 				t.Error("missing feature negotiation on v2 poll")
 			}
 			var body struct {

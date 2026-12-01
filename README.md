@@ -88,6 +88,14 @@ docker compose up -d auditglance-connector
 
 For Docker containers using the `json-file` logging driver, set `"envelope": "docker-json"` and `"dockerStream": "stdout"` (access) or `"stderr"` (error) on a v2 stream pointing to `/var/lib/docker/containers/<id>/<id>-json.log`.
 
+## Opt in to daily traffic totals
+
+Daily totals require approval on the host and in the AuditGlance workspace. Add `"dailyTraffic": true` to the relevant `site` entry in the connector’s reviewed v2 `scopes` array. The site needs an enabled access stream. Apply the file with `sudo auditglance-connector configure --file /path/to/approved-config.json`, then enable daily collection for the site in the workspace. Remove the property or disable collection in the workspace to stop it.
+
+Collection starts at the current end of the approved access logs after both approvals are in place. It runs in short checks between on-demand searches. The connector sends request totals, HTTP status counts, crawler category counts, and coverage for each workspace calendar day. Raw log entries stay on the host. The first day can be partial, and the current day remains partial. Records written late can update a day while it is still in the local checkpoint.
+
+The connector stores offsets and up to seven workspace calendar days of aggregate counts in its private state directory. If the checkpoint is lost, collection resumes at the current end of the logs under a new collection ID. Numbered rename rotations can continue from an identifiable, readable, uncompressed predecessor. Date-named rotations can contribute observed counts with partial coverage. A missing predecessor, immediate compression, copytruncate, or an unreadable file can leave a partial day. Retain approved rotated files long enough for the connector to finish reading them.
+
 ---
 
 ## Opt in to systemd service lifecycle events

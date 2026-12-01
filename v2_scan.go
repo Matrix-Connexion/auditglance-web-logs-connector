@@ -29,11 +29,12 @@ func (group *scanGroup) UnmarshalJSON(data []byte) error {
 
 type v2Job struct {
 	Job
-	Revision         string       `json:"revision"`
-	ScopeIDs         []string     `json:"scopeIds"`
-	GroupBy          scanGroup    `json:"groupBy,omitempty"`
-	InvestigateUntil *time.Time   `json:"investigateUntil,omitempty"`
-	Page             *pageRequest `json:"page,omitempty"`
+	Revision         string              `json:"revision"`
+	ScopeIDs         []string            `json:"scopeIds"`
+	GroupBy          scanGroup           `json:"groupBy,omitempty"`
+	Analytics        manualAnalyticsMode `json:"analytics,omitempty"`
+	InvestigateUntil *time.Time          `json:"investigateUntil,omitempty"`
+	Page             *pageRequest        `json:"page,omitempty"`
 }
 
 func (job v2Job) ranksClientIPs() bool {
@@ -42,6 +43,16 @@ func (job v2Job) ranksClientIPs() bool {
 
 func (job v2Job) breaksDownTraffic() bool {
 	return job.GroupBy == trafficGroup && job.Filter.Kind == "access" && job.Page == nil
+}
+
+func (job v2Job) includesKind(kind string) bool {
+	if kind == "service" && job.InvestigateUntil == nil {
+		return false
+	}
+	if job.Analytics == incidentAnalytics {
+		return kind == "access" || kind == "error" || kind == "service"
+	}
+	return job.Filter.Kind == "" || job.Filter.Kind == kind
 }
 
 func (job v2Job) validate(config Config, revision string, source string, now time.Time) error {
@@ -62,13 +73,34 @@ func (job v2Job) validate(config Config, revision string, source string, now tim
 	if job.GroupBy != "" && !(job.ranksClientIPs() || job.breaksDownTraffic()) {
 		return errors.New("scoped aggregation requires a primary access search")
 	}
-	known := make(map[string]bool, len(config.Scopes))
+	if job.Analytics != "" {
+		if len(job.ScopeIDs) != 1 || job.Page != nil || job.GroupBy != "" {
+			return errors.New("manual analytics requires a primary search targeting one site")
+		}
+		switch job.Analytics {
+		case incidentAnalytics:
+			if job.Filter.Kind != "" || job.InvestigateUntil == nil || !job.InvestigateUntil.After(now) {
+				return errors.New("incident analytics requires an active investigation search across site feeds")
+			}
+		case trafficAnalytics:
+			if job.Filter.Kind != "access" {
+				return errors.New("traffic analytics requires an access search")
+			}
+		default:
+			return errors.New("invalid manual analytics mode")
+		}
+	}
+	known := make(map[string]string, len(config.Scopes))
 	for _, scope := range config.Scopes {
-		known[scope.ID] = true
+		known[scope.ID] = scope.Kind
 	}
 	for _, id := range job.ScopeIDs {
-		if !known[id] {
+		kind, exists := known[id]
+		if !exists {
 			return errors.New("scoped job requests unknown or duplicate scope")
+		}
+		if job.Analytics != "" && kind != "site" {
+			return errors.New("manual analytics requires a site scope")
 		}
 		delete(known, id)
 	}
@@ -96,6 +128,7 @@ type v2Result struct {
 	FindingsLimited   bool              `json:"findingsLimited,omitempty"`
 	ClientIPRanking   *clientIPRanking  `json:"clientIpRanking,omitempty"`
 	TrafficBreakdown  *trafficBreakdown `json:"trafficBreakdown,omitempty"`
+	Analytics         *manualAnalytics  `json:"analytics,omitempty"`
 	Result
 	Revision string           `json:"revision"`
 	Rows     []scopedRow      `json:"rows"`
@@ -127,13 +160,15 @@ func selectedV2Scopes(config Config, job v2Job) map[string]*selectedScope {
 		selected[scope.ID] = &selectedScope{pathPolicy: paths,
 			excluded: pathExcluded || prefixExcluded,
 			states:   make(map[string]*scanState)}
-		if job.Filter.Kind != "" {
+		if job.Analytics == incidentAnalytics {
+			selected[scope.ID].kinds = []string{"access", "error"}
+		} else if job.Filter.Kind != "" {
 			selected[scope.ID].kinds = []string{job.Filter.Kind}
 		}
 	}
 	if job.Filter.Kind == "" {
 		for _, stream := range config.Streams {
-			if !stream.Enabled || (stream.kind() == "service" && job.InvestigateUntil == nil) {
+			if !stream.Enabled || !job.includesKind(stream.kind()) {
 				continue
 			}
 			for _, scopeID := range stream.ScopeIDs {
@@ -148,7 +183,7 @@ func selectedV2Scopes(config Config, job v2Job) map[string]*selectedScope {
 				continue
 			}
 			for _, stream := range config.Streams {
-				if (stream.kind() != "service" || job.InvestigateUntil != nil) && slices.Contains(stream.ScopeIDs, scopeID) && !slices.Contains(scope.kinds, stream.kind()) {
+				if job.includesKind(stream.kind()) && slices.Contains(stream.ScopeIDs, scopeID) && !slices.Contains(scope.kinds, stream.kind()) {
 					scope.kinds = append(scope.kinds, stream.kind())
 				}
 			}
@@ -174,6 +209,9 @@ func unavailableV2Result(config Config, job v2Job, reason string) v2Result {
 	if job.breaksDownTraffic() {
 		result.TrafficBreakdown = unavailableTrafficBreakdown()
 	}
+	if job.Analytics != "" && job.Page == nil {
+		result.Analytics = emptyManualAnalytics()
+	}
 	selected := selectedV2Scopes(config, job)
 	for _, scopeID := range job.ScopeIDs {
 		if scope := selected[scopeID]; scope != nil {
@@ -195,6 +233,7 @@ type scopedScan struct {
 	counts       rowCounts
 	clientIPs    *clientIPCounts
 	traffic      *trafficCollector
+	analytics    *manualAnalyticsCollector
 	newest       scopedRowHeap
 	selected     map[string]*selectedScope
 }
@@ -215,12 +254,15 @@ func scanV2(ctx context.Context, config Config, job v2Job, bytes int64) v2Result
 	if job.breaksDownTraffic() {
 		search.traffic = newTrafficCollector()
 	}
+	if job.Analytics != "" {
+		search.analytics = newManualAnalyticsCollector(job.Analytics, job.Filter)
+	}
 	approvedHosts := make(map[string][]string, len(config.Scopes))
 	for _, scope := range config.Scopes {
 		approvedHosts[scope.ID] = scope.Hosts
 	}
 	for _, stream := range config.Streams {
-		if stream.Enabled && (stream.kind() != "service" || job.InvestigateUntil != nil) && (job.Filter.Kind == "" || stream.kind() == job.Filter.Kind) {
+		if stream.Enabled && job.includesKind(stream.kind()) {
 			search.scanStream(stream, approvedHosts)
 		}
 	}
@@ -262,6 +304,9 @@ func scanV2(ctx context.Context, config Config, job v2Job, bytes int64) v2Result
 	}
 	if search.traffic != nil {
 		result.TrafficBreakdown = search.traffic.result(result, job.Filter, pathsReadable)
+	}
+	if search.analytics != nil {
+		result.Analytics = search.analytics.result()
 	}
 	result.ScannedBytes = bytes - search.budget.remaining
 	result.Rows = append(result.Rows, search.newest...)
@@ -382,6 +427,9 @@ func (search *scopedScan) add(row scopedRow) {
 	}
 	if search.traffic != nil {
 		search.traffic.add(row.Row)
+	}
+	if search.analytics != nil {
+		search.analytics.add(row.Row)
 	}
 	row.ordinal = search.counts.matched
 	if search.findings != nil {

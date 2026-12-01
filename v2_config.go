@@ -41,6 +41,7 @@ type V2Scope struct {
 	Hosts                 []string `json:"hosts,omitempty"`
 	VisiblePathPrefixes   []string `json:"visiblePathPrefixes,omitempty"`
 	SensitivePathPrefixes []string `json:"sensitivePathPrefixes,omitempty"`
+	DailyTraffic          bool     `json:"dailyTraffic,omitempty"`
 }
 
 func (scope V2Scope) pathPolicy() pathPolicy {
@@ -102,6 +103,9 @@ func (config Config) validateV2() error {
 		}
 		if scope.Kind != "site" && scope.Kind != "installation" {
 			return errors.New("invalid scope kind")
+		}
+		if scope.DailyTraffic && scope.Kind != "site" {
+			return errors.New("daily traffic requires a site scope")
 		}
 		if len(scope.Hosts) > maxHostsPerSite || (scope.Kind == "installation" && len(scope.Hosts) != 0) {
 			return errors.New("invalid scope host list")

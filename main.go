@@ -114,12 +114,20 @@ func enroll(ctx context.Context, config Config, roots *x509.CertPool, state *loc
 
 func runConnector(ctx context.Context, config Config, roots *x509.CertPool, state *localState, source string, certificate tls.Certificate) error {
 	var scoped *v2PollState
+	var nextDaily, nextDailyPrune time.Time
+	collectDaily := false
 	if config.Version == scopedVersion {
 		revision, err := state.configurationRevision(config)
 		if err != nil {
 			return err
 		}
 		scoped = &v2PollState{revision: revision}
+		collectDaily = len(dailyLogGroups(config)) > 0
+	}
+	if !collectDaily {
+		if err := clearDailyProgress(state); err != nil {
+			log.Print("Cannot clear private daily traffic progress")
+		}
 	}
 	client := newClient(roots, &certificate)
 	defer func() { client.http.CloseIdleConnections() }()
@@ -127,6 +135,12 @@ func runConnector(ctx context.Context, config Config, roots *x509.CertPool, stat
 	backoff := time.Second
 	for ctx.Err() == nil {
 		now := time.Now()
+		if collectDaily && !now.Before(nextDailyPrune) {
+			nextDailyPrune = now.Add(time.Hour)
+			if err := pruneDailyCheckpoint(state, scoped.revision, now); err != nil {
+				log.Print("Cannot prune the private daily traffic checkpoint")
+			}
+		}
 		lifetime := certificate.Leaf.NotAfter.Sub(certificate.Leaf.NotBefore)
 		if now.After(nextRenew) && now.After(certificate.Leaf.NotAfter.Add(-min(lifetime/5, 12*time.Hour))) {
 			nextRenew = now.Add(time.Minute)
@@ -189,6 +203,13 @@ func runConnector(ctx context.Context, config Config, roots *x509.CertPool, stat
 			done()
 			if jobErr != nil && ctx.Err() == nil {
 				log.Printf("Connector job could not be completed: %v", jobErr)
+			}
+		} else if scoped != nil && scoped.idle && collectDaily && !time.Now().Before(nextDaily) {
+			err := dailyTrafficTick(ctx, config, client, state, scoped.revision, time.Now())
+			nextDaily = time.Now().Add(dailyTickInterval)
+			if err != nil && ctx.Err() == nil {
+				log.Print("Daily traffic collection could not complete this check. It will retry while idle.")
+				nextDaily = time.Now().Add(time.Minute)
 			}
 		}
 		sleepContext(ctx, 500*time.Millisecond)

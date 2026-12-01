@@ -51,10 +51,11 @@ func snapshotBinding(job v2Job) string {
 	return hex.EncodeToString(digest[:])
 }
 
-// The worker sends the complete retained set to its local parent. Only a bounded
-// page leaves the host. The file includes aggregates and a fixed-size binding.
+// The worker sends the retained rows and analytics to its local parent.
+// The continuation snapshot reserves room for its fixed-size binding.
 func fitSnapshotRows(result v2Result) []scopedRow {
 	snapshot := investigationSnapshot{Binding: strings.Repeat("0", 64), Result: snapshotResult(result)}
+	snapshot.Result.Analytics = result.Analytics
 	n := largestPrefix(min(len(result.Rows), snapshotRowLimit), func(n int) bool {
 		snapshot.Result.Rows = result.Rows[:n]
 		return encodedWithin(snapshot, snapshotByteLimit)
@@ -73,6 +74,7 @@ func snapshotResult(result v2Result) v2Result {
 	result = withoutFindings(result)
 	result.ClientIPRanking = nil
 	result.TrafficBreakdown = nil
+	result.Analytics = nil
 	return result
 }
 
