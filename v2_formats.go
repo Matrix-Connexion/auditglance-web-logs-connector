@@ -17,7 +17,7 @@ var serviceUnitPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,119}
 
 func validServiceUnit(unit string) bool { return serviceUnitPattern.MatchString(unit) }
 
-func parseV2Record(format string, record []byte, location *time.Location) (scopedRow, string, bool) {
+func parseV2Record(format string, record []byte, location *time.Location, rawQuery *string) (scopedRow, string, bool) {
 	switch format {
 	case "service-jsonl":
 		var event struct {
@@ -33,20 +33,23 @@ func parseV2Record(format string, record []byte, location *time.Location) (scope
 		}
 		return scopedRow{}, "", false
 	case "caddy-access", "caddy-error":
-		row, host, ok := parseCaddyWithHost(format, record)
+		row, host, ok := parseCaddyWithHost(format, record, rawQuery)
 		return row, normalizeV2Host(host), ok
+	case "nginx-access", "apache-access":
+		row, ok := parseCombined(string(record), rawQuery)
+		return scopedRow{Row: row}, "", ok
 	case "nginx-vhost-access", "apache-vhost-access":
 		line := string(record)
 		if split := strings.IndexAny(line, " \t"); split > 0 {
-			if row, ok := parseCombined(strings.TrimLeft(line[split+1:], " \t")); ok {
+			if row, ok := parseCombined(strings.TrimLeft(line[split+1:], " \t"), rawQuery); ok {
 				return scopedRow{Row: row}, normalizeV2Host(line[:split]), true
 			}
 		}
 		// A combined entry can lack the host field while its timestamp remains usable.
-		row, ok := parseCombined(line)
+		row, ok := parseCombined(line, rawQuery)
 		return scopedRow{Row: row}, "", ok
 	case "nginx-error":
-		row, ok := parseNginxErrorWithZone(string(record), location, true)
+		row, ok := parseNginxErrorWithZone(string(record), location, true, rawQuery)
 		return scopedRow{Row: row}, "", ok
 	case "apache-error":
 		row, ok := parseApacheErrorWithZone(string(record), location, true)

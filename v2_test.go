@@ -152,7 +152,7 @@ func TestV2PollResyncsWithoutLegacyFallback(t *testing.T) {
 			syncCalls.Add(1)
 			w.Write([]byte(`{"version":2}`))
 		case "/v2/connector/poll":
-			if r.Header.Get("X-AuditGlance-Features") != "investigations-v1, error-message-search-v1, client-ip-ranking-v1, traffic-breakdown-v1, manual-analytics-v1" {
+			if r.Header.Get("X-AuditGlance-Features") != "investigations-v1, error-message-search-v1, client-ip-ranking-v1, traffic-breakdown-v1, manual-analytics-v1, case-route-details-v1" {
 				t.Error("missing feature negotiation on v2 poll")
 			}
 			var body struct {
@@ -228,11 +228,11 @@ func TestV2DistinguishesAmbiguousAndNonexistentWallTimestamps(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, timestamp := range []string{"2025/11/02 01:30:00", "2025/03/09 02:30:00"} {
-		if _, _, ok := parseV2Record("nginx-error", []byte(timestamp+" [error] 12#12: message"), ny); ok {
+		if _, _, ok := parseV2Record("nginx-error", []byte(timestamp+" [error] 12#12: message"), ny, nil); ok {
 			t.Fatalf("nonunique wall timestamp was mapped to a definite instant: %s", timestamp)
 		}
 	}
-	instant, _, ok := parseV2Record("nginx-error", []byte("2025/11/02 02:30:00 [error] 12#12: message"), ny)
+	instant, _, ok := parseV2Record("nginx-error", []byte("2025/11/02 02:30:00 [error] 12#12: message"), ny, nil)
 	if !ok || instant.At != at("2025-11-02T07:30:00Z") {
 		t.Fatalf("valid late local timestamp got %+v", instant)
 	}

@@ -33,6 +33,7 @@ type v2Job struct {
 	ScopeIDs         []string            `json:"scopeIds"`
 	GroupBy          scanGroup           `json:"groupBy,omitempty"`
 	Analytics        manualAnalyticsMode `json:"analytics,omitempty"`
+	CaseRouteDetails *caseRouteDetails   `json:"caseRouteDetails,omitempty"`
 	InvestigateUntil *time.Time          `json:"investigateUntil,omitempty"`
 	Page             *pageRequest        `json:"page,omitempty"`
 }
@@ -73,6 +74,9 @@ func (job v2Job) validate(config Config, revision string, source string, now tim
 	if job.GroupBy != "" && !(job.ranksClientIPs() || job.breaksDownTraffic()) {
 		return errors.New("scoped aggregation requires a primary access search")
 	}
+	if job.CaseRouteDetails != nil && job.GroupBy != "" {
+		return errors.New("case route details require an ungrouped site search")
+	}
 	if job.Analytics != "" {
 		if len(job.ScopeIDs) != 1 || job.Page != nil || job.GroupBy != "" {
 			return errors.New("manual analytics requires a primary search targeting one site")
@@ -102,15 +106,19 @@ func (job v2Job) validate(config Config, revision string, source string, now tim
 		if job.Analytics != "" && kind != "site" {
 			return errors.New("manual analytics requires a site scope")
 		}
+		if job.CaseRouteDetails != nil && kind != "site" {
+			return errors.New("case route details require site scopes")
+		}
 		delete(known, id)
 	}
 	return nil
 }
 
 type scopedRow struct {
-	ordinal  int
-	IPSource string        `json:"ipSource,omitempty"`
-	Service  *serviceEvent `json:"service,omitempty"`
+	ordinal          int
+	IPSource         string            `json:"ipSource,omitempty"`
+	Service          *serviceEvent     `json:"service,omitempty"`
+	CaseRouteExample *caseRouteExample `json:"caseRouteExample,omitempty"`
 	Row
 	ScopeID  string `json:"scopeId"`
 	StreamID string `json:"streamId"`
@@ -142,10 +150,12 @@ func emptyV2Result(revision string) v2Result {
 }
 
 type selectedScope struct {
-	pathPolicy pathPolicy
-	excluded   bool
-	kinds      []string
-	states     map[string]*scanState
+	pathPolicy       pathPolicy
+	routeDetails     *caseRouteDetails
+	visibleQueryKeys []string
+	excluded         bool
+	kinds            []string
+	states           map[string]*scanState
 }
 
 func selectedV2Scopes(config Config, job v2Job) map[string]*selectedScope {
@@ -160,6 +170,10 @@ func selectedV2Scopes(config Config, job v2Job) map[string]*selectedScope {
 		selected[scope.ID] = &selectedScope{pathPolicy: paths,
 			excluded: pathExcluded || prefixExcluded,
 			states:   make(map[string]*scanState)}
+		if scope.Kind == "site" && len(paths.visible) != 0 && job.GroupBy == "" {
+			selected[scope.ID].routeDetails = job.CaseRouteDetails
+			selected[scope.ID].visibleQueryKeys = scope.VisibleQueryKeys
+		}
 		if job.Analytics == incidentAnalytics {
 			selected[scope.ID].kinds = []string{"access", "error"}
 		} else if job.Filter.Kind != "" {
@@ -315,7 +329,7 @@ func scanV2(ctx context.Context, config Config, job v2Job, bytes int64) v2Result
 		result.FindingsEvaluated = true
 		result.Findings, result.FindingsLimited = search.findings.results()
 		result.FindingsLimited = result.FindingsLimited || result.Status != "complete"
-		result.Rows = fitSnapshotRows(result)
+		result.Rows = fitSnapshotRows(result, job.CaseRouteDetails)
 	}
 	return result
 }
@@ -323,6 +337,7 @@ func scanV2(ctx context.Context, config Config, job v2Job, bytes int64) v2Result
 func (search *scopedScan) scanStream(stream V2Stream, approvedHosts map[string][]string) {
 	observed := make(map[string]*scanState, len(stream.ScopeIDs))
 	hosts := make(map[string]string)
+	readQuery := false
 	for _, scopeID := range stream.ScopeIDs {
 		if stream.Mode == "host" {
 			for _, host := range approvedHosts[scopeID] {
@@ -331,6 +346,7 @@ func (search *scopedScan) scanStream(stream V2Stream, approvedHosts map[string][
 		}
 		if scope := search.selected[scopeID]; scope != nil && !scope.excluded {
 			observed[scopeID] = &scanState{}
+			readQuery = readQuery || (scope.routeDetails != nil && scope.routeDetails.Query && len(scope.visibleQueryKeys) != 0)
 		}
 	}
 	if len(observed) == 0 {
@@ -376,7 +392,12 @@ func (search *scopedScan) scanStream(stream V2Stream, approvedHosts map[string][
 			}
 			record = inner
 		}
-		row, host, ok := parseV2Record(stream.Format, record, location)
+		var rawQuery string
+		var capture *string
+		if readQuery {
+			capture = &rawQuery
+		}
+		row, host, ok := parseV2Record(stream.Format, record, location, capture)
 		if !ok {
 			return skippedLogRecord(stream.Format, record, location, false)
 		}
@@ -393,7 +414,7 @@ func (search *scopedScan) scanStream(stream V2Stream, approvedHosts map[string][
 		if state := observed[scopeID]; state != nil {
 			state.noteTime(row.At)
 			row.ScopeID, row.StreamID = scopeID, stream.ID
-			search.add(row)
+			search.add(row, rawQuery)
 		}
 		return readLogRecord(stream.Format, record, location)
 	})
@@ -414,8 +435,9 @@ func (search *scopedScan) scanStream(stream V2Stream, approvedHosts map[string][
 	}
 }
 
-func (search *scopedScan) add(row scopedRow) {
-	if !search.selected[row.ScopeID].pathPolicy.permits(row.Path) {
+func (search *scopedScan) add(row scopedRow, rawQuery string) {
+	scope := search.selected[row.ScopeID]
+	if !scope.pathPolicy.permits(row.Path) {
 		row.Path = ""
 	}
 	if !search.filter.matches(row.Row) || (search.errorMessage != nil && (row.Kind != "error" || !search.errorMessage.MatchString(row.Message))) {
@@ -428,18 +450,22 @@ func (search *scopedScan) add(row scopedRow) {
 	if search.traffic != nil {
 		search.traffic.add(row.Row)
 	}
-	if search.analytics != nil {
-		search.analytics.add(row.Row)
-	}
 	row.ordinal = search.counts.matched
 	if search.findings != nil {
 		search.findings.add(row)
 	} else {
 		row.IPSource = ""
 	}
+	keepRow := len(search.newest) < search.limit || row.At.After(search.newest[0].At)
+	if scope.routeDetails != nil && (keepRow || search.analytics != nil) && (row.Kind == "access" || row.Kind == "error") {
+		row.CaseRouteExample = scope.routeDetails.example(row.Path, rawQuery, scope.visibleQueryKeys)
+	}
+	if search.analytics != nil {
+		search.analytics.add(row)
+	}
 	if len(search.newest) < search.limit {
 		heap.Push(&search.newest, row)
-	} else if row.At.After(search.newest[0].At) {
+	} else if keepRow {
 		search.newest[0] = row
 		heap.Fix(&search.newest, 0)
 	}

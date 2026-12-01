@@ -250,7 +250,10 @@ func (wizard hostWizard) edit(config *Config) error {
 		if len(scope.VisiblePathPrefixes) != 0 {
 			currentPolicy = strings.Join(scope.VisiblePathPrefixes, ", ")
 		}
-		fmt.Fprintf(wizard.out, "Path visibility for %s (%s): %s (query strings & credentials are always stripped)\n", scope.Label, scope.Kind, currentPolicy)
+		fmt.Fprintf(wizard.out, "Path visibility for %s (%s): %s\n", scope.Label, scope.Kind, currentPolicy)
+		if len(scope.VisibleQueryKeys) != 0 {
+			fmt.Fprintf(wizard.out, "Approved query keys for manual case evidence: %s\n", strings.Join(scope.VisibleQueryKeys, ", "))
+		}
 		change, err := wizard.yes("Customize path visibility policy?")
 		if err != nil {
 			return err

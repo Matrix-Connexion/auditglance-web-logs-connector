@@ -41,6 +41,7 @@ type V2Scope struct {
 	Hosts                 []string `json:"hosts,omitempty"`
 	VisiblePathPrefixes   []string `json:"visiblePathPrefixes,omitempty"`
 	SensitivePathPrefixes []string `json:"sensitivePathPrefixes,omitempty"`
+	VisibleQueryKeys      []string `json:"visibleQueryKeys,omitempty"`
 	DailyTraffic          bool     `json:"dailyTraffic,omitempty"`
 }
 
@@ -119,6 +120,9 @@ func (config Config) validateV2() error {
 		}
 		policy := Config{VisiblePathPrefixes: scope.VisiblePathPrefixes, SensitivePathPrefixes: scope.SensitivePathPrefixes}
 		if err := policy.validatePathPrefixes(); err != nil {
+			return err
+		}
+		if err := scope.validateVisibleQueryKeys(); err != nil {
 			return err
 		}
 		scopes[scope.ID] = scope

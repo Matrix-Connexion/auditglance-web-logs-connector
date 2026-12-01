@@ -14,6 +14,14 @@ var (
 	trafficExtension  = regexp.MustCompile(`^\.[A-Za-z]{1,8}[0-9]{0,3}$`)
 )
 
+func trafficSegmentParts(segment string) (base, extension string) {
+	extension = path.Ext(segment)
+	if trafficExtension.MatchString(extension) && len(extension) < len(segment) {
+		return strings.TrimSuffix(segment, extension), extension
+	}
+	return segment, ""
+}
+
 // The parser and scope path policy supply the approved URI before grouping.
 func trafficPathLabel(approved string) string {
 	if approved == "" {
@@ -28,12 +36,7 @@ func trafficPathLabel(approved string) string {
 		if err != nil {
 			return ""
 		}
-		base, extension := segment, path.Ext(segment)
-		if trafficExtension.MatchString(extension) && len(extension) < len(segment) {
-			base = strings.TrimSuffix(segment, extension)
-		} else {
-			extension = ""
-		}
+		base, extension := trafficSegmentParts(segment)
 		if trafficIdentifier.MatchString(base) || idPattern.MatchString(strings.ToLower(base)) ||
 			credentialToken.MatchString(base) || looksLikeRawSecret(base) {
 			segments[i] = ":id" + extension

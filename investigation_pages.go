@@ -33,11 +33,12 @@ type resultPage struct {
 }
 
 type investigationSnapshot struct {
-	Binding string   `json:"binding"`
-	Result  v2Result `json:"result"`
+	Binding          string            `json:"binding"`
+	CaseRouteDetails *caseRouteDetails `json:"caseRouteDetails,omitempty"`
+	Result           v2Result          `json:"result"`
 }
 
-func snapshotBinding(job v2Job) string {
+func snapshotBinding(job v2Job, original *caseRouteDetails) string {
 	scopes := slices.Clone(job.ScopeIDs)
 	slices.Sort(scopes)
 	filter := job.Filter
@@ -46,15 +47,16 @@ func snapshotBinding(job v2Job) string {
 		Source, Revision string
 		Scopes           []string
 		Filter           Filter
-	}{job.SourceID, job.Revision, scopes, filter})
+		CaseRouteDetails *caseRouteDetails `json:"caseRouteDetails,omitempty"`
+	}{job.SourceID, job.Revision, scopes, filter, original})
 	digest := sha256.Sum256(identity)
 	return hex.EncodeToString(digest[:])
 }
 
 // The worker sends the retained rows and analytics to its local parent.
 // The continuation snapshot reserves room for its fixed-size binding.
-func fitSnapshotRows(result v2Result) []scopedRow {
-	snapshot := investigationSnapshot{Binding: strings.Repeat("0", 64), Result: snapshotResult(result)}
+func fitSnapshotRows(result v2Result, options *caseRouteDetails) []scopedRow {
+	snapshot := investigationSnapshot{Binding: strings.Repeat("0", 64), CaseRouteDetails: options, Result: snapshotResult(result)}
 	snapshot.Result.Analytics = result.Analytics
 	n := largestPrefix(min(len(result.Rows), snapshotRowLimit), func(n int) bool {
 		snapshot.Result.Rows = result.Rows[:n]
@@ -130,7 +132,7 @@ func firstInvestigationPage(dir string, job v2Job, full v2Result, now time.Time)
 	}
 	result := buildPage(full, 0, job.rowsRequested())
 	if result.Page.NextOffset != 0 {
-		snapshot := investigationSnapshot{Binding: snapshotBinding(job), Result: snapshotResult(full)}
+		snapshot := investigationSnapshot{Binding: snapshotBinding(job, job.CaseRouteDetails), CaseRouteDetails: job.CaseRouteDetails, Result: snapshotResult(full)}
 		if !job.InvestigateUntil.After(now) || saveSnapshot(dir, job.ID, *job.InvestigateUntil, snapshot, now) != nil {
 			result.Page.Total = len(result.Rows)
 			result.Page.NextOffset = 0
@@ -155,8 +157,18 @@ func continuedInvestigationPage(dir string, config Config, job v2Job, now time.T
 	name := snapshotName(job.Page.ParentJobID, *job.InvestigateUntil)
 	data, err := readPrivate(filepath.Join(location, name), snapshotByteLimit)
 	var saved investigationSnapshot
-	if err != nil || strictJSON(data, &saved) != nil || saved.Binding != snapshotBinding(job) || job.Page.Offset >= len(saved.Result.Rows) {
+	if err != nil || strictJSON(data, &saved) != nil || saved.Binding != snapshotBinding(job, saved.CaseRouteDetails) || job.Page.Offset >= len(saved.Result.Rows) {
 		return unavailable()
+	}
+	original, requested := saved.CaseRouteDetails.flags(), job.CaseRouteDetails.flags()
+	if requested.IDs && !original.IDs || requested.Query && !original.Query {
+		return unavailable()
+	}
+	if requested != original {
+		for i := range saved.Result.Rows {
+			row := &saved.Result.Rows[i]
+			row.CaseRouteExample = requested.restrict(row.CaseRouteExample)
+		}
 	}
 	return buildPage(snapshotResult(saved.Result), job.Page.Offset, job.rowsRequested())
 }

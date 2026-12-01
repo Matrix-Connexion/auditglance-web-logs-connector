@@ -10,7 +10,7 @@ Open-source, read-only Go connector for **AuditGlance Web Logs**. It runs on you
   - Native `systemd` services writing local log files.
   - Running **Docker Compose** and **standalone Docker** containers—including bind mounts, local volumes, and official container images logging to `stdout`/`stderr` via Docker's `json-file` log driver.
 - **Guided setup & ACL remediation**: Interactive installer with `[Y/n]` defaults, built-in SHA-256 verification, and optional read-only `setfacl` setup when the service user lacks permissions on approved log files.
-- **Privacy-aware log parsing**: Preserves real URLs (including UUIDs and slugs), error messages, and user agents for troubleshooting while stripping query strings, fragments, JWTs, API keys, and credential path segments locally.
+- **Privacy-aware log parsing**: Returns approved paths, error messages and user agents for troubleshooting. The connector removes query strings, fragments and recognizable credentials locally. Sites can separately approve individual query parameters for manual case evidence.
 
 ---
 
@@ -87,6 +87,14 @@ docker compose up -d auditglance-connector
 | `service-jsonl` | Approved installation lifecycle JSONL with `timestamp`, `unit` and `event` |
 
 For Docker containers using the `json-file` logging driver, set `"envelope": "docker-json"` and `"dockerStream": "stdout"` (access) or `"stderr"` (error) on a v2 stream pointing to `/var/lib/docker/containers/<id>/<id>-json.log`.
+
+## Approve endpoint details for case evidence
+
+Manual searches and comparisons can supply an observed endpoint for a case alongside its route template. Concrete path IDs require the workspace’s ID option and an approved path on the host. Query values require the workspace’s query option and an explicit list of parameter names on that site. The default list is empty.
+
+For example, add `"visibleQueryKeys": ["page", "status", "orderId"]` to the relevant `site` entry of your reviewed v2 configuration. Apply the file with `sudo auditglance-connector configure --file /path/to/approved-config.json`. Key names are case-sensitive. A site can approve up to 16 names. An observed endpoint can include up to four approved values of up to 64 characters each. Identifier parameters such as `orderId` also require the workspace’s ID option.
+
+For an approved request to `/orders/42?page=2&status=open`, the route totals stay grouped under `/orders/:id`. With both options enabled, a case can show the observed path `/orders/42` and the approved values `page=2` and `status=open`. Sensitive path prefixes, credential-like fields and URL fragments are excluded. Removing a key or changing a path prefix changes the source configuration revision.
 
 ## Opt in to daily traffic totals
 

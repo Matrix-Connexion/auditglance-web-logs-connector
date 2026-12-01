@@ -50,7 +50,7 @@ func parseRecord(format string, record []byte, location *time.Location) (Row, bo
 	case "caddy-access", "caddy-error":
 		return parseCaddy(format, record)
 	case "nginx-access", "apache-access":
-		return parseCombined(string(record))
+		return parseCombined(string(record), nil)
 	case "nginx-error":
 		return parseNginxError(string(record), location)
 	case "apache-error":
@@ -83,11 +83,11 @@ func parseRecord(format string, record []byte, location *time.Location) (Row, bo
 }
 
 func parseCaddy(format string, record []byte) (Row, bool) {
-	row, _, ok := parseCaddyWithHost(format, record)
+	row, _, ok := parseCaddyWithHost(format, record, nil)
 	return row.Row, ok
 }
 
-func parseCaddyWithHost(format string, record []byte) (scopedRow, string, bool) {
+func parseCaddyWithHost(format string, record []byte, rawQuery *string) (scopedRow, string, bool) {
 	var entry struct {
 		Timestamp *float64 `json:"ts"`
 		Level     string   `json:"level"`
@@ -139,7 +139,7 @@ func parseCaddyWithHost(format string, record []byte) (scopedRow, string, bool) 
 			row.IP, row.IPSource = remote, "caddy_remote"
 		}
 		row.Method = safeMethod(entry.Request.Method)
-		row.Path = safePath(entry.Request.URI)
+		row.Path = requestPath(entry.Request.URI, rawQuery)
 		rawUA := ""
 		for name, values := range entry.Request.Headers {
 			if strings.EqualFold(name, "User-Agent") {
@@ -183,7 +183,7 @@ func caddyRecordTime(timestamp *float64) time.Time {
 	return time.Unix(int64(seconds), int64(math.Round(fraction*1e9))).UTC()
 }
 
-func parseCombined(line string) (Row, bool) {
+func parseCombined(line string, rawQuery *string) (Row, bool) {
 	fields := combinedLine.FindStringSubmatch(line)
 	if fields == nil {
 		return Row{}, false
@@ -196,7 +196,7 @@ func parseCombined(line string) (Row, bool) {
 	if !httpStatus(status) {
 		return Row{}, false
 	}
-	method, path := requestParts(fields[3])
+	method, path := requestParts(fields[3], rawQuery)
 	return Row{
 		At: at.UTC(), Kind: "access", IP: normalizedIP(fields[1]), Method: method,
 		Path: path, Status: status, Crawler: classifyCrawler(fields[5]), UserAgent: safeUserAgent(fields[5]),
@@ -204,10 +204,10 @@ func parseCombined(line string) (Row, bool) {
 }
 
 func parseNginxError(line string, location *time.Location) (Row, bool) {
-	return parseNginxErrorWithZone(line, location, false)
+	return parseNginxErrorWithZone(line, location, false, nil)
 }
 
-func parseNginxErrorWithZone(line string, location *time.Location, requireUnique bool) (Row, bool) {
+func parseNginxErrorWithZone(line string, location *time.Location, requireUnique bool, rawQuery *string) (Row, bool) {
 	fields := nginxError.FindStringSubmatch(line)
 	if fields == nil {
 		return Row{}, false
@@ -223,7 +223,7 @@ func parseNginxErrorWithZone(line string, location *time.Location, requireUnique
 		row.IP = normalizedIP(client[1])
 	}
 	if request := nginxRequest.FindStringSubmatch(body); request != nil {
-		row.Method, row.Path = requestParts(request[1])
+		row.Method, row.Path = requestParts(request[1], rawQuery)
 	}
 	// Trim trailing ", client: ..." context so the primary error message stays concise.
 	summary := body
@@ -283,12 +283,24 @@ func normalizedIP(value string) string {
 	return ip.Unmap().String()
 }
 
-func requestParts(raw string) (method, path string) {
+func requestParts(raw string, rawQuery *string) (method, path string) {
 	fields := strings.Fields(raw)
 	if len(fields) == 3 && strings.HasPrefix(fields[2], "HTTP/") {
-		return safeMethod(fields[0]), safePath(fields[1])
+		return safeMethod(fields[0]), requestPath(fields[1], rawQuery)
 	}
 	return "", ""
+}
+
+func requestPath(target string, rawQuery *string) string {
+	path := safePath(target)
+	if rawQuery != nil {
+		*rawQuery = ""
+		if path != "" {
+			withoutFragment, _, _ := strings.Cut(target, "#")
+			_, *rawQuery, _ = strings.Cut(withoutFragment, "?")
+		}
+	}
+	return path
 }
 
 func safeMethod(value string) string {

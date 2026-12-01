@@ -520,7 +520,7 @@ func (group dailyLogGroup) consume(changes dailyFileChanges, record []byte, trun
 			group.invalid(changes, input, logRecordTime(input.Format, inner, time.UTC, true), from, now)
 			continue
 		}
-		row, host, ok := parseV2Record(input.Format, inner, time.UTC)
+		row, host, ok := parseV2Record(input.Format, inner, time.UTC, nil)
 		if !ok {
 			group.invalid(changes, input, logRecordTime(input.Format, inner, time.UTC, false), from, now)
 			continue

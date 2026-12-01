@@ -53,12 +53,13 @@ func (state *localState) configurationRevision(config Config) (string, error) {
 }
 
 type scopeSummary struct {
-	ID             string `json:"id"`
-	InstallationID string `json:"installationId"`
-	Label          string `json:"label"`
-	Kind           string `json:"kind"`
-	RequestPaths   string `json:"requestPaths"`
-	DailyTraffic   bool   `json:"dailyTraffic,omitempty"`
+	ID               string   `json:"id"`
+	InstallationID   string   `json:"installationId"`
+	Label            string   `json:"label"`
+	Kind             string   `json:"kind"`
+	RequestPaths     string   `json:"requestPaths"`
+	VisibleQueryKeys []string `json:"visibleQueryKeys,omitempty"`
+	DailyTraffic     bool     `json:"dailyTraffic,omitempty"`
 }
 
 type streamSummary struct {
@@ -94,8 +95,12 @@ func configurationSummary(config Config, revision string) v2Configuration {
 		if len(scope.VisiblePathPrefixes) > 0 {
 			requestPaths = "restricted"
 		}
-		summary.Scopes = append(summary.Scopes, scopeSummary{ID: scope.ID, InstallationID: scope.InstallationID,
-			Label: scope.Label, Kind: scope.Kind, RequestPaths: requestPaths, DailyTraffic: scope.DailyTraffic})
+		public := scopeSummary{ID: scope.ID, InstallationID: scope.InstallationID,
+			Label: scope.Label, Kind: scope.Kind, RequestPaths: requestPaths, DailyTraffic: scope.DailyTraffic}
+		if scope.Kind == "site" && requestPaths == "restricted" {
+			public.VisibleQueryKeys = scope.VisibleQueryKeys
+		}
+		summary.Scopes = append(summary.Scopes, public)
 	}
 	for _, stream := range config.Streams {
 		readiness := "disabled"

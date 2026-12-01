@@ -63,6 +63,7 @@ type manualAnalytics struct {
 	manualAnalyticsCounts
 	Buckets        []manualAnalyticsBucket `json:"buckets"`
 	Routes         []trafficLabelCount     `json:"routes"`
+	RouteExamples  []caseRouteExample      `json:"routeExamples,omitempty"`
 	IPs            []trafficLabelCount     `json:"ips"`
 	Crawlers       []trafficLabelCount     `json:"crawlers"`
 	Patterns       []trafficLabelCount     `json:"patterns"`
@@ -116,6 +117,7 @@ type manualAnalyticsCollector struct {
 	totals                          manualAnalyticsCounts
 	buckets                         map[time.Duration]manualAnalyticsCounts
 	routes, ips, crawlers, patterns analyticsLabels
+	routeExamples                   map[string]*caseRouteExample
 	latency                         *hdrhistogram.Histogram
 }
 
@@ -128,7 +130,7 @@ func newManualAnalyticsCollector(mode manualAnalyticsMode, filter Filter) *manua
 		buckets: make(map[time.Duration]manualAnalyticsCounts)}
 }
 
-func (collector *manualAnalyticsCollector) add(row Row) {
+func (collector *manualAnalyticsCollector) add(row scopedRow) {
 	var delta manualAnalyticsCounts
 	switch row.Kind {
 	case "access":
@@ -140,7 +142,7 @@ func (collector *manualAnalyticsCollector) add(row Row) {
 			delta.ServerErrors = 1
 		}
 		if collector.mode == trafficAnalytics || delta.ClientErrors+delta.ServerErrors > 0 {
-			collector.routes.add(trafficPathLabel(row.Path))
+			collector.addRoute(row)
 		}
 		collector.ips.add(row.IP)
 		crawler := row.Crawler
@@ -151,7 +153,7 @@ func (collector *manualAnalyticsCollector) add(row Row) {
 		collector.addLatency(row.DurationMs)
 	case "error":
 		delta.Errors = 1
-		collector.patterns.add(manualErrorPattern(row))
+		collector.patterns.add(manualErrorPattern(row.Row))
 	default:
 		return
 	}
@@ -160,6 +162,25 @@ func (collector *manualAnalyticsCollector) add(row Row) {
 	bucket.add(delta)
 	collector.buckets[offset] = bucket
 	collector.totals.add(delta)
+}
+
+func (collector *manualAnalyticsCollector) addRoute(row scopedRow) {
+	label := trafficPathLabel(row.Path)
+	collector.routes.add(label)
+	example := row.CaseRouteExample
+	if example == nil || collector.routes.counts[label] == 0 {
+		return
+	}
+	// Prefer an observation with an approved query. Its path and parameters
+	// must always come from the same request.
+	previous := collector.routeExamples[label]
+	if previous != nil && (len(previous.Query) != 0 || len(example.Query) == 0) {
+		return
+	}
+	if collector.routeExamples == nil {
+		collector.routeExamples = make(map[string]*caseRouteExample)
+	}
+	collector.routeExamples[label] = example
 }
 
 func (collector *manualAnalyticsCollector) addLatency(durationMs *float64) {
@@ -179,6 +200,11 @@ func (collector *manualAnalyticsCollector) result() *manualAnalytics {
 	}
 	slices.SortFunc(result.Buckets, func(left, right manualAnalyticsBucket) int { return left.At.Compare(right.At) })
 	result.Routes, result.RouteLimited = collector.routes.ranking(manualRankingLimit)
+	for _, route := range result.Routes {
+		if example := collector.routeExamples[route.Label]; example != nil {
+			result.RouteExamples = append(result.RouteExamples, *example)
+		}
+	}
 	result.IPs, result.IPLimited = collector.ips.ranking(manualRankingLimit)
 	result.Patterns, result.PatternLimited = collector.patterns.ranking(manualRankingLimit)
 	result.Crawlers, _ = collector.crawlers.ranking(len(crawlers) + 1)

@@ -279,14 +279,14 @@ func TestV2ManualAnalyticsSharesRetainedRowByteLimit(t *testing.T) {
 		At: at("2025-12-01T09:00:00Z"), Kind: "error", Message: strings.Repeat("<", 300),
 	}}
 	full.Rows = slices.Repeat([]scopedRow{row}, snapshotRowLimit)
-	without := len(fitSnapshotRows(full))
+	without := len(fitSnapshotRows(full, nil))
 	full.Analytics = emptyManualAnalytics()
 	for i := range 12 {
 		full.Analytics.Routes = append(full.Analytics.Routes, trafficLabelCount{
 			Label: fmt.Sprintf("/public/%s-%02d", strings.Repeat("a", 500), i), Count: 1,
 		})
 	}
-	with := len(fitSnapshotRows(full))
+	with := len(fitSnapshotRows(full, nil))
 	if with >= without || with > snapshotRowLimit {
 		t.Fatalf("snapshot retained %d rows with analytics and %d without", with, without)
 	}

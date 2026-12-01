@@ -176,10 +176,10 @@ func TestInvestigationSnapshotAndPageHandleWorstCaseJSONSize(t *testing.T) {
 	for i := range small.Rows {
 		small.Rows[i].Message = ""
 	}
-	if got := len(fitSnapshotRows(small)); got != snapshotRowLimit {
+	if got := len(fitSnapshotRows(small, nil)); got != snapshotRowLimit {
 		t.Fatalf("small record snapshot kept %d", got)
 	}
-	full.Rows = fitSnapshotRows(full)
+	full.Rows = fitSnapshotRows(full, nil)
 	if n := len(full.Rows); n >= snapshotRowLimit || n <= 1 {
 		t.Fatalf("snapshot rows %d", n)
 	}
