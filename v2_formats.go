@@ -18,6 +18,10 @@ var serviceUnitPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,119}
 func validServiceUnit(unit string) bool { return serviceUnitPattern.MatchString(unit) }
 
 func parseV2Record(format string, record []byte, location *time.Location, rawQuery *string) (scopedRow, string, bool) {
+	return parseV2RecordInWindow(format, record, location, rawQuery, nil)
+}
+
+func parseV2RecordInWindow(format string, record []byte, location *time.Location, rawQuery *string, window *Filter) (scopedRow, string, bool) {
 	switch format {
 	case "service-jsonl":
 		var event struct {
@@ -36,18 +40,18 @@ func parseV2Record(format string, record []byte, location *time.Location, rawQue
 		row, host, ok := parseCaddyWithHost(format, record, rawQuery)
 		return row, normalizeV2Host(host), ok
 	case "nginx-access", "apache-access":
-		row, ok := parseCombined(string(record), rawQuery)
-		return scopedRow{Row: row}, "", ok
+		row, ok := parseScopedCombined(string(record), rawQuery, window)
+		return row, "", ok
 	case "nginx-vhost-access", "apache-vhost-access":
 		line := string(record)
 		if split := strings.IndexAny(line, " \t"); split > 0 {
-			if row, ok := parseCombined(strings.TrimLeft(line[split+1:], " \t"), rawQuery); ok {
-				return scopedRow{Row: row}, normalizeV2Host(line[:split]), true
+			if row, ok := parseScopedCombined(strings.TrimLeft(line[split+1:], " \t"), rawQuery, window); ok {
+				return row, normalizeV2Host(line[:split]), true
 			}
 		}
 		// A combined entry can lack the host field while its timestamp remains usable.
-		row, ok := parseCombined(line, rawQuery)
-		return scopedRow{Row: row}, "", ok
+		row, ok := parseScopedCombined(line, rawQuery, window)
+		return row, "", ok
 	case "nginx-error":
 		row, ok := parseNginxErrorWithZone(string(record), location, true, rawQuery)
 		return scopedRow{Row: row}, "", ok
@@ -62,6 +66,16 @@ func parseV2Record(format string, record []byte, location *time.Location, rawQue
 		}
 		return scoped, "", ok
 	}
+}
+
+func parseScopedCombined(line string, rawQuery *string, window *Filter) (scopedRow, bool) {
+	row, agent, ok := parseCombinedFields(line, rawQuery, window)
+	if window == nil || len(agent) > 512 {
+		row.UserAgent = safeUserAgent(agent)
+		return scopedRow{Row: row}, ok
+	}
+	// Keep only a bounded copy. A substring would retain the whole log line.
+	return scopedRow{Row: row, rawUserAgent: strings.Clone(agent)}, ok
 }
 
 func parseWallTime(layout, value string, location *time.Location, requireUnique bool) (time.Time, error) {

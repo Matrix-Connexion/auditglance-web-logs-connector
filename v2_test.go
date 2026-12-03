@@ -289,7 +289,7 @@ func TestConnectorDrainPreservesOnlyInFlightWorkForBoundedTime(t *testing.T) {
 func TestV2DockerJSONUnwrapsStdoutAndStderrWithRichFilters(t *testing.T) {
 	path := filepath.Join(logDir(t), "container-json.log")
 	writeLog(t, path,
-		`{"log":"192.0.2.50 - - [01/Dec/2025:09:10:00 +0000] \"POST /api/orders/550e8400-e29b-41d4-a716-446655440000 HTTP/1.1\" 502 128 \"-\" \"Mozilla/5.0 (compatible; GPTBot/1.0)\"\n","stream":"stdout","time":"2025-12-01T09:10:00Z"}`+"\n"+
+		`{"log":"192.0.2.50 - - [01/Dec/2025:09:10:00 +0000] \"POST /api/orders/550e8400-e29b-41d4-a716-446655440000 HTTP/1.1\" 502 128 \"-\" \"Mozilla/5.0 (compatible; GPTBot/1.0) token=private-fixture-agent\"\n","stream":"stdout","time":"2025-12-01T09:10:00Z"}`+"\n"+
 			`{"log":"192.0.2.51 - - [01/Dec/2025:09:11:00 +0000] \"GET /health HTTP/1.1\" 200 12 \"-\" \"curl/8.7.1\"\n","stream":"stdout","time":"2025-12-01T09:11:00Z"}`+"\n"+
 			`{"log":"2025/12/01 09:10:00 [error] 10#10: *1 upstream timed out (110: Connection timed out), client: 192.0.2.50, request: \"POST /api/orders/550e8400-e29b-41d4-a716-446655440000 HTTP/1.1\"\n","stream":"stderr","time":"2025-12-01T09:10:00Z"}`+"\n")
 	config := Config{
@@ -320,6 +320,9 @@ func TestV2DockerJSONUnwrapsStdoutAndStderrWithRichFilters(t *testing.T) {
 			if row.Status != 502 || row.Crawler != "gptbot" || !strings.Contains(row.UserAgent, "GPTBot") || row.Path != "/api/orders/550e8400-e29b-41d4-a716-446655440000" {
 				t.Fatalf("unexpected access row: %+v", row)
 			}
+			if row.rawUserAgent != "" || strings.Contains(row.UserAgent, "private-fixture-agent") || !strings.Contains(row.UserAgent, "[redacted]") {
+				t.Fatal("the access result contained an unredacted user agent")
+			}
 		}
 		if row.Kind == "error" {
 			gotError = true
@@ -338,5 +341,50 @@ func TestV2DockerJSONUnwrapsStdoutAndStderrWithRichFilters(t *testing.T) {
 	only5xx := scanV2(context.Background(), config, v2Job{Job: Job{Filter: errFilter}, Revision: v2Revision, ScopeIDs: []string{v2SiteA}}, maxScanBytes)
 	if only5xx.Matched != 1 || only5xx.Rows[0].Status != 502 {
 		t.Fatalf("statusClass/method/crawler filter failed: %+v", only5xx)
+	}
+}
+
+func TestV2DockerSearchReadsBothChannelsWithinOneFileBudget(t *testing.T) {
+	path := filepath.Join(logDir(t), "container-json.log")
+	const old = `{"log":"192.0.2.50 - - [30/Nov/2025:23:00:00 +0000] \"GET /old HTTP/1.1\" 200 0 \"-\" \"curl/8.7.1\"\n","stream":"stdout","time":"2025-11-30T23:00:00Z"}` + "\n"
+	const access = `{"log":"192.0.2.50 - - [01/Dec/2025:09:10:00 +0000] \"GET /test HTTP/1.1\" 200 0 \"-\" \"curl/8.7.1\"\n","stream":"stdout","time":"2025-12-01T09:10:00Z"}` + "\n"
+	const problem = `{"log":"2025/12/01 09:11:00 [error] 10#10: *1 upstream timed out, client: 192.0.2.50\n","stream":"stderr","time":"2025-12-01T09:11:00Z"}` + "\n"
+	config := Config{
+		Version:       2,
+		Installations: []V2Installation{{ID: v2InstallID, Label: "Docker Nginx", Server: "nginx", Origin: "docker"}},
+		Scopes:        []V2Scope{{ID: v2SiteA, InstallationID: v2InstallID, Label: "Container logs", Kind: "installation", VisiblePathPrefixes: []string{"/"}}},
+		Streams: []V2Stream{
+			{ID: v2StreamID, Label: "Docker stdout", Path: path, Format: "nginx-access", Mode: "installation", ScopeIDs: []string{v2SiteA}, Enabled: true, Envelope: "docker-json", DockerStream: "stdout"},
+			{ID: "d499a518-0b72-4c61-adfb-407e9fdd6209", Label: "Docker stderr", Path: path, Format: "nginx-error", Mode: "installation", ScopeIDs: []string{v2SiteA}, Enabled: true, ParseTimezone: "UTC", Envelope: "docker-json", DockerStream: "stderr"},
+		},
+	}
+	job := v2Job{Job: Job{Filter: dayFilter("")}, Revision: v2Revision, ScopeIDs: []string{v2SiteA}}
+	for _, test := range []struct {
+		name, contents string
+		matches        int
+	}{
+		{name: "both channels have events", contents: old + access + problem, matches: 2},
+		{name: "stderr has no events", contents: old + access, matches: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			writeLog(t, path, test.contents)
+			result := scanV2(context.Background(), config, job, int64(len(test.contents)+5))
+			if result.Status != "complete" || result.Matched != test.matches || result.ScannedBytes != int64(len(test.contents)) {
+				t.Fatalf("expected both channels checked with one read, got %+v", result)
+			}
+			if got := result.Coverage[1]; got.Kind != "error" || got.Status != "complete" || (got.From == nil) != (test.matches == 1) {
+				t.Fatalf("unexpected error coverage: %+v", got)
+			}
+		})
+	}
+	for _, test := range []struct{ contents, status, reason string }{
+		{access, "partial", "retention_window"},
+		{old + access + "invalid envelope\n", "unavailable", "invalid_record"},
+	} {
+		writeLog(t, path, test.contents)
+		result := scanV2(context.Background(), config, job, int64(len(test.contents)+5))
+		if got := result.Coverage[1]; got.Kind != "error" || got.Status != test.status || got.Reason != test.reason || got.From != nil {
+			t.Fatalf("unproven Docker stderr coverage: %+v", got)
+		}
 	}
 }

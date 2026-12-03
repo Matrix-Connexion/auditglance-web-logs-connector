@@ -184,23 +184,33 @@ func caddyRecordTime(timestamp *float64) time.Time {
 }
 
 func parseCombined(line string, rawQuery *string) (Row, bool) {
+	row, agent, ok := parseCombinedFields(line, rawQuery, nil)
+	row.UserAgent = safeUserAgent(agent)
+	return row, ok
+}
+
+func parseCombinedFields(line string, rawQuery *string, window *Filter) (Row, string, bool) {
 	fields := combinedLine.FindStringSubmatch(line)
 	if fields == nil {
-		return Row{}, false
+		return Row{}, "", false
 	}
 	at, err := time.Parse(combinedTimeLayout, fields[2])
 	if err != nil || !validEventTime(at) {
-		return Row{}, false
+		return Row{}, "", false
 	}
 	status, _ := strconv.Atoi(fields[4])
 	if !httpStatus(status) {
-		return Row{}, false
+		return Row{}, "", false
+	}
+	// Valid historical entries establish retention. Their request details cannot match this window.
+	if window != nil && !window.includesTime(at) {
+		return Row{At: at.UTC(), Kind: "access"}, "", true
 	}
 	method, path := requestParts(fields[3], rawQuery)
 	return Row{
 		At: at.UTC(), Kind: "access", IP: normalizedIP(fields[1]), Method: method,
-		Path: path, Status: status, Crawler: classifyCrawler(fields[5]), UserAgent: safeUserAgent(fields[5]),
-	}, true
+		Path: path, Status: status, Crawler: classifyCrawler(fields[5]),
+	}, fields[5], true
 }
 
 func parseNginxError(line string, location *time.Location) (Row, bool) {

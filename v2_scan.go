@@ -116,12 +116,20 @@ func (job v2Job) validate(config Config, revision string, source string, now tim
 
 type scopedRow struct {
 	ordinal          int
+	rawUserAgent     string
 	IPSource         string            `json:"ipSource,omitempty"`
 	Service          *serviceEvent     `json:"service,omitempty"`
 	CaseRouteExample *caseRouteExample `json:"caseRouteExample,omitempty"`
 	Row
 	ScopeID  string `json:"scopeId"`
 	StreamID string `json:"streamId"`
+}
+
+func (row *scopedRow) redactUserAgent() {
+	if row.rawUserAgent != "" {
+		row.UserAgent = safeUserAgent(row.rawUserAgent)
+		row.rawUserAgent = ""
+	}
 }
 
 type scopedCoverage struct {
@@ -275,11 +283,7 @@ func scanV2(ctx context.Context, config Config, job v2Job, bytes int64) v2Result
 	for _, scope := range config.Scopes {
 		approvedHosts[scope.ID] = scope.Hosts
 	}
-	for _, stream := range config.Streams {
-		if stream.Enabled && job.includesKind(stream.kind()) {
-			search.scanStream(stream, approvedHosts)
-		}
-	}
+	search.scanStreams(config.Streams, job, approvedHosts)
 	result := emptyV2Result(job.Revision)
 	available, complete := 0, 0
 	pathsReadable := false
@@ -323,6 +327,9 @@ func scanV2(ctx context.Context, config Config, job v2Job, bytes int64) v2Result
 		result.Analytics = search.analytics.result()
 	}
 	result.ScannedBytes = bytes - search.budget.remaining
+	for index := range search.newest {
+		search.newest[index].redactUserAgent()
+	}
 	result.Rows = append(result.Rows, search.newest...)
 	slices.SortFunc(result.Rows, compareScopedRows)
 	if search.findings != nil {
@@ -334,70 +341,94 @@ func scanV2(ctx context.Context, config Config, job v2Job, bytes int64) v2Result
 	return result
 }
 
-func (search *scopedScan) scanStream(stream V2Stream, approvedHosts map[string][]string) {
-	observed := make(map[string]*scanState, len(stream.ScopeIDs))
-	hosts := make(map[string]string)
-	readQuery := false
+type scopedStreamScan struct {
+	stream       V2Stream
+	observed     map[string]*scanState
+	hosts        map[string]string
+	location     *time.Location
+	readQuery    bool
+	unattributed bool
+	content      scanState
+}
+
+func (search *scopedScan) scanStreams(streams []V2Stream, job v2Job, approvedHosts map[string][]string) {
+	var groups [][]*scopedStreamScan
+	dockerGroups := make(map[string]int)
+	for _, stream := range streams {
+		if !stream.Enabled || !job.includesKind(stream.kind()) {
+			continue
+		}
+		plan := search.prepareStream(stream, approvedHosts)
+		if plan == nil {
+			continue
+		}
+		if stream.Envelope == "docker-json" {
+			if index, found := dockerGroups[stream.Path]; found {
+				groups[index] = append(groups[index], plan)
+				continue
+			}
+			dockerGroups[stream.Path] = len(groups)
+		}
+		groups = append(groups, []*scopedStreamScan{plan})
+	}
+	for _, group := range groups {
+		plan := group[0]
+		if plan.stream.Envelope == "docker-json" {
+			search.scanDockerStreams(group)
+			continue
+		}
+		var serviceWindowEnd time.Time
+		if plan.stream.Format == "service-jsonl" {
+			serviceWindowEnd = search.filter.To
+		}
+		state := scanState{}
+		scanSourceFiles(search.budget, plan.stream.Path, &state, search.filter, serviceWindowEnd, search.streamReader(plan))
+		search.finishStream(plan, state, time.Time{})
+	}
+}
+
+func (search *scopedScan) prepareStream(stream V2Stream, approvedHosts map[string][]string) *scopedStreamScan {
+	plan := &scopedStreamScan{stream: stream, observed: make(map[string]*scanState, len(stream.ScopeIDs)),
+		hosts: make(map[string]string), location: time.UTC}
 	for _, scopeID := range stream.ScopeIDs {
 		if stream.Mode == "host" {
 			for _, host := range approvedHosts[scopeID] {
-				hosts[host] = scopeID
+				plan.hosts[host] = scopeID
 			}
 		}
 		if scope := search.selected[scopeID]; scope != nil && !scope.excluded {
-			observed[scopeID] = &scanState{}
-			readQuery = readQuery || (scope.routeDetails != nil && scope.routeDetails.Query && len(scope.visibleQueryKeys) != 0)
+			plan.observed[scopeID] = &scanState{}
+			plan.readQuery = plan.readQuery || (scope.routeDetails != nil && scope.routeDetails.Query && len(scope.visibleQueryKeys) != 0)
 		}
 	}
-	if len(observed) == 0 {
-		return
+	if len(plan.observed) == 0 {
+		return nil
 	}
-	location := time.UTC
 	if stream.ParseTimezone != "" {
-		load, err := time.LoadLocation(stream.ParseTimezone)
+		location, err := time.LoadLocation(stream.ParseTimezone)
 		if err != nil {
-			for scopeID := range observed {
+			for scopeID := range plan.observed {
 				search.selected[scopeID].states[stream.kind()].note("file_unavailable")
 			}
-			return
+			return nil
 		}
-		location = load
+		plan.location = location
 	}
-	unattributed := false
-	fileState := scanState{}
-	// Docker json-file logs can have two streams (stdout access + stderr error) pointing to the same physical file.
-	budget := search.budget
-	if stream.Envelope == "docker-json" {
-		budget = &scanBudget{ctx: search.budget.ctx, remaining: search.budget.remaining, seenFiles: make(map[fileIdentity]bool)}
-		defer func() { search.budget.remaining = budget.remaining }()
-	}
-	var serviceWindowEnd time.Time
-	if stream.Format == "service-jsonl" {
-		serviceWindowEnd = search.filter.To
-	}
-	scanSourceFiles(budget, stream.Path, &fileState, search.filter, serviceWindowEnd, func(record []byte, truncated bool) recordObservation {
+	return plan
+}
+
+func (search *scopedScan) streamReader(plan *scopedStreamScan) recordReader {
+	stream, location := plan.stream, plan.location
+	return func(record []byte, truncated bool) recordObservation {
 		if truncated {
-			if stream.Envelope == "docker-json" {
-				return recordObservation{skipped: true}
-			}
 			return skippedLogRecord(stream.Format, record, location, true)
-		}
-		if stream.Envelope == "docker-json" {
-			inner, matched, ok := unwrapDockerJSON(record, stream.DockerStream)
-			if !ok {
-				return recordObservation{skipped: true}
-			}
-			if !matched || len(inner) == 0 {
-				return recordObservation{}
-			}
-			record = inner
 		}
 		var rawQuery string
 		var capture *string
-		if readQuery {
+		if plan.readQuery {
 			capture = &rawQuery
 		}
-		row, host, ok := parseV2Record(stream.Format, record, location, capture)
+		row, host, ok := parseV2RecordInWindow(stream.Format, record, location, capture, &search.filter)
 		if !ok {
 			return skippedLogRecord(stream.Format, record, location, false)
 		}
@@ -405,31 +436,91 @@ func (search *scopedScan) scanStream(stream V2Stream, approvedHosts map[string][
 		if stream.Mode == "host" {
 			if host == "" {
 				if search.filter.includesTime(row.At) {
-					unattributed = true
+					plan.unattributed = true
 				}
 				return recordObservation{}
 			}
-			scopeID = hosts[host]
+			scopeID = plan.hosts[host]
 		}
-		if state := observed[scopeID]; state != nil {
+		if state := plan.observed[scopeID]; state != nil {
 			state.noteTime(row.At)
-			row.ScopeID, row.StreamID = scopeID, stream.ID
-			search.add(row, rawQuery)
+			if search.filter.includesTime(row.At) {
+				row.ScopeID, row.StreamID = scopeID, stream.ID
+				search.add(row, rawQuery)
+			}
 		}
 		return readLogRecord(stream.Format, record, location)
+	}
+}
+
+func (search *scopedScan) scanDockerStreams(group []*scopedStreamScan) {
+	state := scanState{}
+	var coveredFrom time.Time
+	readers := make([]recordReader, len(group))
+	for index, plan := range group {
+		readers[index] = search.streamReader(plan)
+	}
+	scanSourceFilesWithObserver(search.budget, group[0].stream.Path, &state, time.Time{}, func() recordObserver {
+		observers := make([]recordObserver, len(group))
+		for index, plan := range group {
+			observers[index] = observeLogRecords(&plan.content, search.filter, readers[index])
+		}
+		return func(record []byte, truncated bool) {
+			if truncated {
+				state.note("invalid_record")
+				return
+			}
+			entry, valid := readDockerJSON(record)
+			if !valid {
+				state.note("invalid_record")
+				return
+			}
+			// The Docker envelope can establish the start of the physical log. It
+			// never becomes a display timestamp for an event in the other channel.
+			if coveredFrom.IsZero() || coveredFrom.After(search.filter.From) {
+				if at, err := time.Parse(time.RFC3339Nano, entry.Time); err == nil && validEventTime(at) &&
+					at.Before(search.filter.To) && (coveredFrom.IsZero() || at.Before(coveredFrom)) {
+					coveredFrom = at
+				}
+			}
+			inner := bytes.TrimRight([]byte(entry.Log), "\r\n")
+			if len(inner) == 0 {
+				return
+			}
+			for index, plan := range group {
+				if channel := plan.stream.DockerStream; channel == "" || channel == entry.Stream {
+					observers[index](inner, false)
+				}
+			}
+		}
 	})
-	for id, streamState := range observed {
-		combined := search.selected[id].states[stream.kind()]
+	for _, plan := range group {
+		start := time.Time{}
+		if plan.stream.Mode == "installation" && plan.stream.DockerStream != "" {
+			start = coveredFrom
+		}
+		search.finishStream(plan, state, start)
+	}
+}
+
+func (search *scopedScan) finishStream(plan *scopedStreamScan, fileState scanState, coveredFrom time.Time) {
+	for id, streamState := range plan.observed {
+		combined := search.selected[id].states[plan.stream.kind()]
 		combined.started = combined.started || fileState.started
 		if !streamState.first.IsZero() {
 			combined.noteTime(streamState.first)
 			combined.noteTime(streamState.last)
 		}
+		streamState.coveredFrom = coveredFrom
+		if !coveredFrom.IsZero() {
+			combined.coveredFrom = coveredFrom
+		}
 		combined.note(fileState.reason)
-		if unattributed {
+		combined.note(plan.content.reason)
+		if plan.unattributed {
 			combined.note("unattributed_records")
 		}
-		if streamState.first.IsZero() || streamState.first.After(search.filter.From) {
+		if !streamState.reaches(search.filter.From) {
 			combined.note("retention_window")
 		}
 	}
@@ -471,12 +562,21 @@ func (search *scopedScan) add(row scopedRow, rawQuery string) {
 	}
 }
 
+type dockerLogEntry struct {
+	Log    string `json:"log"`
+	Stream string `json:"stream"`
+	Time   string `json:"time"`
+}
+
+func readDockerJSON(record []byte) (dockerLogEntry, bool) {
+	var entry dockerLogEntry
+	ok := json.Unmarshal(record, &entry) == nil && (entry.Stream == "stdout" || entry.Stream == "stderr")
+	return entry, ok
+}
+
 func unwrapDockerJSON(record []byte, wantStream string) ([]byte, bool, bool) {
-	var entry struct {
-		Log    string `json:"log"`
-		Stream string `json:"stream"`
-	}
-	if json.Unmarshal(record, &entry) != nil || (entry.Stream != "stdout" && entry.Stream != "stderr") {
+	entry, ok := readDockerJSON(record)
+	if !ok {
 		return nil, false, false
 	}
 	if wantStream != "" && entry.Stream != wantStream {

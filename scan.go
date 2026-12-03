@@ -44,10 +44,11 @@ func (source LogSource) kind() string {
 }
 
 type scanState struct {
-	started bool
-	first   time.Time
-	last    time.Time
-	reason  string
+	started     bool
+	first       time.Time
+	last        time.Time
+	coveredFrom time.Time
+	reason      string
 }
 
 func (state *scanState) note(reason string) {
@@ -72,6 +73,13 @@ func (state scanState) coverage(kind string, start time.Time) Coverage {
 		return entry
 	}
 	if state.first.IsZero() {
+		if state.reason == "" && state.reaches(start) {
+			entry.Status = "complete"
+			return entry
+		}
+		if state.reason == "retention_window" && !state.coveredFrom.IsZero() {
+			entry.Status = "partial"
+		}
 		if entry.Reason == "" {
 			entry.Reason = "retention_window"
 		}
@@ -81,12 +89,17 @@ func (state scanState) coverage(kind string, start time.Time) Coverage {
 	switch {
 	case state.reason != "":
 		entry.Status = "partial"
-	case state.first.After(start):
+	case !state.reaches(start):
 		entry.Status, entry.Reason = "partial", "retention_window"
 	default:
 		entry.Status = "complete"
 	}
 	return entry
+}
+
+func (state scanState) reaches(start time.Time) bool {
+	return (!state.first.IsZero() && !state.first.After(start)) ||
+		(!state.coveredFrom.IsZero() && !state.coveredFrom.After(start))
 }
 
 func emptyResult() Result {
@@ -236,6 +249,12 @@ func (search *searchScan) scanSource(source LogSource, location *time.Location, 
 }
 
 func scanSourceFiles(budget *scanBudget, sourcePath string, state *scanState, filter Filter, serviceWindowEnd time.Time, consume recordReader) {
+	scanSourceFilesWithObserver(budget, sourcePath, state, serviceWindowEnd, func() recordObserver {
+		return observeLogRecords(state, filter, consume)
+	})
+}
+
+func scanSourceFilesWithObserver(budget *scanBudget, sourcePath string, state *scanState, serviceWindowEnd time.Time, observer func() recordObserver) {
 	if err := budget.check(); err != nil {
 		state.note(scanErrorReason(err))
 		return
@@ -252,7 +271,7 @@ func scanSourceFiles(budget *scanBudget, sourcePath string, state *scanState, fi
 	if !serviceWindowEnd.IsZero() {
 		// Service exports replace the complete snapshot. The validated open inode
 		// supplies both records and the cutoff even when a refresh renames a new file over it.
-		if err := scanLogFile(budget, root, active, state, filter, consume); err != nil {
+		if err := scanLogFileWithObserver(budget, root, active, state, observer()); err != nil {
 			state.note(scanErrorReason(err))
 		} else if serviceWindowEnd.After(active.modified()) {
 			state.note("retention_window")
@@ -277,7 +296,7 @@ func scanSourceFiles(budget *scanBudget, sourcePath string, state *scanState, fi
 			continue
 		}
 		remaining := budget.remaining
-		err := scanLogFile(budget, root, candidate, state, filter, consume)
+		err := scanLogFileWithObserver(budget, root, candidate, state, observer())
 		if err == nil || budget.remaining < remaining {
 			visited = append(visited, candidate.info)
 		}
@@ -471,6 +490,37 @@ func openLogFile(root *os.Root, candidate logCandidate) (*os.File, os.FileInfo, 
 }
 
 func scanLogFile(budget *scanBudget, root *os.Root, candidate logCandidate, state *scanState, filter Filter, consume recordReader) error {
+	return scanLogFileWithObserver(budget, root, candidate, state, observeLogRecords(state, filter, consume))
+}
+
+type recordObserver func([]byte, bool)
+
+func observeLogRecords(state *scanState, filter Filter, consume recordReader) recordObserver {
+	var traceAt time.Time
+	traceStarted := false
+	return func(record []byte, truncated bool) {
+		entry := consume(record, truncated)
+		switch entry.trace {
+		case phpErrorEntry:
+			traceAt, traceStarted = entry.at, false
+		case phpTraceStart:
+			entry.at, traceStarted = traceAt, !traceAt.IsZero()
+		case phpTraceLine:
+			if traceStarted {
+				entry.at = traceAt
+			} else {
+				traceAt = time.Time{}
+			}
+		default:
+			traceAt, traceStarted = time.Time{}, false
+		}
+		if entry.skipped && (entry.at.IsZero() || filter.includesTime(entry.at)) {
+			state.note("invalid_record")
+		}
+	}
+}
+
+func scanLogFileWithObserver(budget *scanBudget, root *os.Root, candidate logCandidate, state *scanState, observe recordObserver) error {
 	file, after, err := openLogFile(root, candidate)
 	if err != nil {
 		return err
@@ -497,28 +547,6 @@ func scanLogFile(budget *scanBudget, root *os.Root, candidate logCandidate, stat
 	}
 	state.started = true
 	reader := bufio.NewReaderSize(budgetReader{budget: budget, source: stream}, maxRecordBytes)
-	var traceAt time.Time
-	traceStarted := false
-	observe := func(record []byte, truncated bool) {
-		entry := consume(record, truncated)
-		switch entry.trace {
-		case phpErrorEntry:
-			traceAt, traceStarted = entry.at, false
-		case phpTraceStart:
-			entry.at, traceStarted = traceAt, !traceAt.IsZero()
-		case phpTraceLine:
-			if traceStarted {
-				entry.at = traceAt
-			} else {
-				traceAt = time.Time{}
-			}
-		default:
-			traceAt, traceStarted = time.Time{}, false
-		}
-		if entry.skipped && (entry.at.IsZero() || filter.includesTime(entry.at)) {
-			state.note("invalid_record")
-		}
-	}
 	discarded := false
 	for {
 		record, err := reader.ReadSlice('\n')

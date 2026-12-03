@@ -136,5 +136,10 @@ func (collector *findingCollector) results() ([]finding, bool) {
 		found = append(found, eligible...)
 	}
 	slices.SortFunc(found, compareFindings)
+	for _, item := range found {
+		for index := range item.Evidence {
+			item.Evidence[index].redactUserAgent()
+		}
+	}
 	return found, limited
 }
