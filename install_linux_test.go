@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"io"
 	"os"
@@ -10,9 +11,76 @@ import (
 	"testing"
 )
 
+func TestInstallerReviewsDailyTrafficOnlyForEnabledSiteAccess(t *testing.T) {
+	for _, test := range []struct {
+		name, scopeKind, format, answer string
+		enabled, approved, wantApproval bool
+		wantPrompt, wantOwnerStep       bool
+	}{
+		{name: "off by default", scopeKind: "site", format: "nginx-access", enabled: true, wantPrompt: true},
+		{name: "explicit approval", scopeKind: "site", format: "nginx-access", answer: "y", enabled: true, wantApproval: true, wantPrompt: true, wantOwnerStep: true},
+		{name: "default keeps existing approval", scopeKind: "site", format: "nginx-access", enabled: true, approved: true, wantApproval: true, wantPrompt: true, wantOwnerStep: true},
+		{name: "explicit withdrawal", scopeKind: "site", format: "nginx-access", answer: "y", enabled: true, approved: true, wantPrompt: true},
+		{name: "no prompt for installation", scopeKind: "installation", format: "nginx-access", enabled: true},
+		{name: "no prompt for error-only site", scopeKind: "site", format: "nginx-error", enabled: true},
+		{name: "disabled stream keeps its prior approval", scopeKind: "site", format: "nginx-access", approved: true, wantApproval: true},
+		{name: "no approved stream", scopeKind: "site"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			config := hostFixture(filepath.Join(t.TempDir(), "example.log"))
+			config.Scopes = config.Scopes[:1]
+			scope := &config.Scopes[0]
+			scope.Kind, scope.Label, scope.DailyTraffic = test.scopeKind, "Example", test.approved
+			var input string
+			if test.format == "" {
+				config.Streams = nil
+			} else {
+				stream := &config.Streams[0]
+				stream.Format, stream.Enabled = test.format, test.enabled
+				stream.Mode, stream.ScopeIDs = "dedicated", []string{scope.ID}
+				if scope.Kind == "installation" {
+					stream.Mode, scope.Hosts = "installation", nil
+				}
+				input = "n\n" // Keep the stream as configured.
+				if test.format == "nginx-error" {
+					stream.ParseTimezone = "UTC"
+					input += "n\n" // Keep the parse timezone as configured.
+				}
+			}
+			input += "n\nn\nn\n" // Skip discovery, manual logs, and path policy changes.
+			if test.wantPrompt {
+				input += test.answer + "\n"
+			}
+			input += "y\n" // Apply the configuration.
+			var output bytes.Buffer
+			wizard := hostWizard{input: bufio.NewReader(strings.NewReader(input)), out: &output}
+			if err := wizard.edit(&config); err != nil {
+				t.Fatal(err)
+			}
+			if err := config.validateV2(); err != nil {
+				t.Fatal(err)
+			}
+			summary := configurationSummary(config, v2Revision)
+			if scope.DailyTraffic != test.wantApproval || summary.Scopes[0].DailyTraffic != test.wantApproval {
+				t.Fatalf("daily traffic approval on host = %t, in summary = %t, want %t", scope.DailyTraffic, summary.Scopes[0].DailyTraffic, test.wantApproval)
+			}
+			if strings.Contains(output.String(), "traffic counts for Example on this host? [y/N]") != test.wantPrompt ||
+				strings.Contains(output.String(), "Enable daily collection") != test.wantOwnerStep {
+				t.Fatalf("unexpected daily traffic guidance:\n%s", &output)
+			}
+			if strings.Contains(output.String(), "Investigate an incident") == test.wantPrompt {
+				t.Fatalf("unexpected site log guidance:\n%s", &output)
+			}
+			if test.scopeKind == "installation" && !strings.Contains(output.String(), "installation-wide") {
+				t.Fatalf("no explanation for installation-wide access:\n%s", &output)
+			}
+		})
+	}
+}
+
 func TestInstallerDeduplicatesSharedComposeLogAndAllowsSiteReattachment(t *testing.T) {
 	const logPath = "/var/lib/docker/volumes/proxy/_data/access.log"
-	wizard := hostWizard{input: bufio.NewReader(strings.NewReader("y\ny\n")), out: io.Discard}
+	wizard := hostWizard{input: bufio.NewReader(strings.NewReader("y\n1,2\n")), out: io.Discard}
 	config := Config{Version: 2}
 	report := DiscoveryReport{Installations: []DiscoveredInstallation{{
 		ID: "compose:proxy/nginx", Server: "nginx", Runtime: "docker-compose",

@@ -18,12 +18,23 @@ Open-source, read-only Go connector for **AuditGlance Web Logs**. It runs on you
 
 1. Open **Sources → Connect source** in your AuditGlance workspace and name your server.
 2. Copy the one-command server install snippet shown in the portal (it auto-detects `amd64`/`arm64`, downloads the matching GitHub Release binary, verifies its SHA-256 digest, and launches `sudo ./auditglance-connector install ...`).
-3. Review discovered web servers and log streams, confirm read-only ACL setup if prompted, and paste the one-time enrollment token when prompted (echo is disabled).
-4. Return to the browser. Once the source shows readable streams, open **Search logs** to check a recent request.
+3. Choose a discovered web server, Docker Compose service, or standalone container by name. Type the numbers of the logs to approve for each site. Choose **Installation logs** to approve the full scope of that log. Press Enter to skip the server or leave its selection empty.
+4. Confirm read-only ACL setup if prompted and paste the one-time enrollment token. The terminal hides the token as you type.
+5. Return to the browser. Once the source shows readable streams, open **Search logs** to check a recent request.
 
 For a standard Nginx container using Docker's `json-file` driver, discovery can find the default access and error output even when the Nginx configuration has no log directives. If discovery misses a container log, choose **Add a local log file manually**, enter the Docker log path, and select its output channel. Add stdout and stderr separately when you need both.
 
 If Docker recreates a web server container, run `sudo auditglance-connector configure`. When discovery finds a single replacement for a missing installation-wide log, it offers to update the existing stream and keeps its saved scope.
+
+During `configure`, your existing approvals stay in place when you skip a service or its discovered logs. Use **Existing log streams** to disable a saved stream or pause an approved site on a shared log.
+
+### Make a site available in Logs
+
+**Investigate an incident**, **Explain a traffic change**, and **Traffic history** require a connected source with an enabled site access stream. **Search logs** also accepts installation-wide streams.
+
+1. On the web server, use a dedicated access log for the site or a supported shared access format that records the site hostname. For a new dedicated log, send a request to the site to verify that the server writes to it.
+2. Run `sudo auditglance-connector configure`. Approve the discovered site access stream, or use **Add a local log file manually** for a file containing only that site's records. For a shared log, approve only the exact site hostnames that the log identifies. Each physical file or Docker output channel can have one stream configuration.
+3. Run `sudo auditglance-connector doctor` to check file access. After the connector publishes the configuration, open Logs and choose the source and site.
 
 ### Host management commands
 
@@ -103,7 +114,9 @@ For an approved request to `/orders/42?page=2&status=open`, the route totals sta
 
 ## Opt in to daily traffic totals
 
-Daily totals require approval on the host and in the AuditGlance workspace. Add `"dailyTraffic": true` to the relevant `site` entry in the connector’s reviewed v2 `scopes` array. The site needs an enabled access stream. Apply the file with `sudo auditglance-connector configure --file /path/to/approved-config.json`, then enable daily collection for the site in the workspace. Remove the property or disable collection in the workspace to stop it.
+Daily totals require approval on the host and in the AuditGlance workspace. In the Linux setup wizard or `sudo auditglance-connector configure`, answer yes when prompted to approve daily traffic counts for a site with an enabled access stream. New approvals default to off. For a reviewed v2 config, set `"dailyTraffic": true` on the relevant `site` in `scopes` and apply it with `sudo auditglance-connector configure --file /path/to/approved-config.json`.
+
+After the connector publishes the configuration, a workspace owner opens **Logs → Traffic history**, selects the source and site, loads a date range, and selects **Enable daily collection**. To stop collection, choose **Disable daily collection** in the workspace, withdraw approval in the host wizard, or remove `dailyTraffic` from the reviewed host config and reapply it.
 
 Collection starts at the current end of the approved access logs after both approvals are in place. It runs in short checks between on-demand searches. The connector sends request totals, HTTP status counts, crawler category counts, and coverage for each workspace calendar day. Raw log entries stay on the host. The first day can be partial, and the current day remains partial. Records written late can update a day while it is still in the local checkpoint.
 

@@ -40,6 +40,49 @@ func TestManualSetupAcceptsBothChannelsOfOneDockerLog(t *testing.T) {
 	}
 }
 
+func TestDiscoveryApprovesOnlySelectedServiceAndSite(t *testing.T) {
+	const shared = "/var/log/nginx/shared.log"
+	report := DiscoveryReport{Installations: []DiscoveredInstallation{
+		{Server: "nginx", Runtime: "docker-compose", ComposeProject: "app", ComposeService: "admin", Sites: []DiscoveredSite{
+			{Name: "admin.example.test", Hosts: []string{"admin.example.test"}, Logs: []DiscoveredLog{{Path: "/var/log/nginx/admin.log", Format: "nginx-access", Scope: "dedicated"}}},
+		}},
+		{Server: "nginx", Runtime: "docker-compose", ComposeProject: "app", ComposeService: "proxy", Sites: []DiscoveredSite{
+			{Name: "alpha.example.test", Hosts: []string{"alpha.example.test"}, Logs: []DiscoveredLog{{Path: shared, Format: "nginx-vhost-access", Scope: "host-aware", Hostnames: []string{"alpha.example.test"}}}},
+			{Name: "beta.example.test", Hosts: []string{"beta.example.test"}, Logs: []DiscoveredLog{{Path: shared, Format: "nginx-vhost-access", Scope: "host-aware", Hostnames: []string{"beta.example.test"}}}},
+			{Name: "Alias without log attribution", Hosts: []string{"alias.example.test"}, Logs: []DiscoveredLog{{Path: shared, Format: "nginx-vhost-access", Scope: "host-aware"}}},
+			{Name: "Wildcard site", Hosts: []string{"*.example.test"}, Logs: []DiscoveredLog{{Path: shared, Format: "nginx-vhost-access", Scope: "host-aware", Hostnames: []string{"*.example.test"}}}},
+			{Name: "Installation logs", Logs: []DiscoveredLog{{Path: shared, Format: "nginx-vhost-access", Scope: "server-wide"}}},
+		}},
+	}}
+	var output bytes.Buffer
+	wizard := hostWizard{input: bufio.NewReader(strings.NewReader("\ny\n2,3\n2\n")), out: &output}
+	config := Config{Version: 2}
+	if err := wizard.reviewDiscovery(&config, report); err != nil {
+		t.Fatalf("site selection failed: %v\n%s", err, &output)
+	}
+	if err := config.validateV2(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "app, service admin") || !strings.Contains(output.String(), "app, service proxy") ||
+		!strings.Contains(output.String(), "Installation logs") || strings.Contains(output.String(), "Alias without log attribution") ||
+		strings.Contains(output.String(), "Wildcard site") {
+		t.Fatalf("missing or unsafe discovery choices:\n%s", &output)
+	}
+	if len(config.Installations) != 1 || config.Installations[0].Label != "NGINX (app, service proxy)" ||
+		len(config.Scopes) != 1 || config.Scopes[0].Label != "beta.example.test" ||
+		len(config.Streams) != 1 || len(config.Streams[0].ScopeIDs) != 1 || config.Streams[0].ScopeIDs[0] != config.Scopes[0].ID {
+		t.Fatalf("unexpected approvals: %+v", config)
+	}
+	savedID := config.Scopes[0].ID
+	wizard.input = bufio.NewReader(strings.NewReader("n\ny\n1\n"))
+	if err := wizard.reviewDiscovery(&config, report); err != nil {
+		t.Fatal(err)
+	}
+	if len(config.Scopes) != 2 || len(config.Streams) != 1 || len(config.Streams[0].ScopeIDs) != 2 || config.Streams[0].ScopeIDs[0] != savedID {
+		t.Fatalf("selecting another site changed the saved approval: %+v", config)
+	}
+}
+
 func TestSetupCanRepairLogPathAfterDockerComposeRecreatesContainer(t *testing.T) {
 	logs := t.TempDir()
 	previous, current := filepath.Join(logs, "previous-json.log"), filepath.Join(logs, "current-json.log")
@@ -55,20 +98,20 @@ func TestSetupCanRepairLogPathAfterDockerComposeRecreatesContainer(t *testing.T)
 		}}}
 	}
 	var output bytes.Buffer
-	wizard := hostWizard{input: bufio.NewReader(strings.NewReader("y\n")), out: &output}
+	wizard := hostWizard{input: bufio.NewReader(strings.NewReader("y\n1\n")), out: &output}
 	config := Config{Version: 2}
 	if err := wizard.reviewDiscovery(&config, report(previous)); err != nil {
 		t.Fatal(err)
 	}
 	old := config.Streams[0]
-	wizard.input = bufio.NewReader(strings.NewReader("y\nn\n"))
+	wizard.input = bufio.NewReader(strings.NewReader("y\n1\nn\n"))
 	if err := wizard.reviewDiscovery(&config, report(current)); err != nil {
 		t.Fatal(err)
 	}
 	if len(config.Streams) != 1 || config.Streams[0].Path != previous {
 		t.Fatalf("changed approval after the server admin declined: %+v", config.Streams)
 	}
-	wizard.input = bufio.NewReader(strings.NewReader("y\ny\n"))
+	wizard.input = bufio.NewReader(strings.NewReader("y\n1\ny\n"))
 	if err := wizard.reviewDiscovery(&config, report(current)); err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +160,7 @@ func TestDockerDiscoveryKeepsAnExistingLegacyApproval(t *testing.T) {
 	if err := addWizardStreamWithEnvelope(&config, scope, logPath, "nginx-access", "installation", "", "docker-json", "stdout"); err != nil {
 		t.Fatal(err)
 	}
-	wizard := hostWizard{input: bufio.NewReader(strings.NewReader("y\n")), out: &bytes.Buffer{}}
+	wizard := hostWizard{input: bufio.NewReader(strings.NewReader("y\n1\n")), out: &bytes.Buffer{}}
 	report := DiscoveryReport{Installations: []DiscoveredInstallation{{
 		Server: "nginx", Runtime: "docker-compose", ComposeProject: "app", ComposeService: "proxy",
 		Sites: []DiscoveredSite{{Name: "Installation logs", Logs: []DiscoveredLog{{

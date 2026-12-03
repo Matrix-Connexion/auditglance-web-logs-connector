@@ -250,6 +250,20 @@ func (wizard hostWizard) edit(config *Config) error {
 				state = "enabled"
 			}
 			fmt.Fprintf(wizard.out, "%d. %s (%s)\n", index+1, stream.Label, state)
+			var scopes []string
+			var installationID string
+			for _, scope := range config.Scopes {
+				if slices.Contains(stream.ScopeIDs, scope.ID) {
+					scopes = append(scopes, scope.Label)
+					installationID = scope.InstallationID
+				}
+			}
+			for _, installation := range config.Installations {
+				if installation.ID == installationID {
+					fmt.Fprintf(wizard.out, "   %s / %s\n", installation.Label, strings.Join(scopes, ", "))
+					break
+				}
+			}
 			change, err := wizard.yes("Change this stream's enable state?")
 			if err != nil {
 				return err
@@ -330,6 +344,9 @@ func (wizard hostWizard) edit(config *Config) error {
 			scope.SensitivePathPrefixes = commaWords(sensitive)
 		}
 	}
+	if err := wizard.reviewSiteTraffic(config); err != nil {
+		return err
+	}
 	fmt.Fprintf(wizard.out, "%d installations, %d scopes, %d approved streams.\n", len(config.Installations), len(config.Scopes), len(config.Streams))
 	if !slices.ContainsFunc(config.Streams, func(stream V2Stream) bool { return stream.Enabled }) {
 		fmt.Fprintln(wizard.out, "No log streams are enabled. The connector can connect to AuditGlance, but log searches will return no results.")
@@ -340,6 +357,56 @@ func (wizard hostWizard) edit(config *Config) error {
 	}
 	if !confirm {
 		return errors.New("connector setup canceled before changing the service")
+	}
+	return nil
+}
+
+func (wizard hostWizard) reviewSiteTraffic(config *Config) error {
+	accessScopes := make(map[string]bool)
+	for _, stream := range config.Streams {
+		if stream.Enabled && stream.kind() == "access" {
+			for _, id := range stream.ScopeIDs {
+				accessScopes[id] = true
+			}
+		}
+	}
+	var siteHasAccess, installationHasAccess, dailyApproved bool
+	for index := range config.Scopes {
+		scope := &config.Scopes[index]
+		if !accessScopes[scope.ID] {
+			continue
+		}
+		if scope.Kind == "installation" {
+			installationHasAccess = true
+			continue
+		}
+		if scope.Kind != "site" {
+			continue
+		}
+		siteHasAccess = true
+		action := "Approve daily traffic counts"
+		if scope.DailyTraffic {
+			action = "Withdraw host approval of daily traffic counts"
+		}
+		change, err := wizard.yes(fmt.Sprintf("%s for %s on this host?", action, scope.Label))
+		if err != nil {
+			return err
+		}
+		if change {
+			scope.DailyTraffic = !scope.DailyTraffic
+		}
+		dailyApproved = dailyApproved || scope.DailyTraffic
+	}
+	if !siteHasAccess {
+		if installationHasAccess {
+			fmt.Fprintln(wizard.out, "Enabled access logs are approved installation-wide.")
+		}
+		fmt.Fprintln(wizard.out, "Investigate an incident, Explain a traffic change, and Traffic history require an enabled site access log.")
+		fmt.Fprintln(wizard.out, "Run sudo auditglance-connector configure to enable an existing site access stream or approve a new one.")
+		fmt.Fprintln(wizard.out, "Use a dedicated site access log or a supported shared access log that records exact site hostnames.")
+	}
+	if dailyApproved {
+		fmt.Fprintln(wizard.out, "After the connector reports this configuration, a workspace owner can open Logs > Traffic history, load the approved site, and select Enable daily collection.")
 	}
 	return nil
 }
