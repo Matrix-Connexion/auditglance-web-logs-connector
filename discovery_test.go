@@ -183,6 +183,58 @@ func TestDiscoveryNginxSharedScopeAndUnknownWriter(t *testing.T) {
 	}
 }
 
+func TestDiscoveryNginxDockerDefaults(t *testing.T) {
+	const logPath = "/var/lib/docker/containers/nginx/nginx-json.log"
+	parse := func(runtime, config, accessStream string) DiscoveredInstallation {
+		files := fstest.MapFS{"nginx.conf": {Data: []byte(config)}}
+		mapper := func(file string) (string, error) {
+			switch file {
+			case "/var/log/nginx/access.log":
+				return encodeDockerJSONTarget(accessStream, logPath), nil
+			case "/var/log/nginx/error.log":
+				return encodeDockerJSONTarget("stderr", logPath), nil
+			case "/logs/custom.log":
+				return file, nil
+			default:
+				return "", errDiscoveryPath
+			}
+		}
+		return discoverConfig(DiscoveredInstallation{Server: "nginx", Runtime: runtime}, files, "/nginx.conf", "/", mapper)
+	}
+	const implicit = `events {} http {
+		server { listen 80; server_name example.test *.example.test; }
+		server { listen 443 ssl; server_name example.test *.example.test; }
+	}`
+	docker := parse("docker-compose", implicit, "stdout")
+	var streams []string
+	for _, site := range docker.Sites {
+		for _, log := range site.Logs {
+			if log.Scope == "server-wide" && log.Path == logPath && log.Envelope == "docker-json" {
+				streams = append(streams, log.Format+":"+log.DockerStream)
+			}
+		}
+	}
+	slices.Sort(streams)
+	if !slices.Equal(streams, []string{"nginx-access:stdout", "nginx-error:stderr"}) {
+		t.Fatalf("expected one installation-wide stream per Docker channel, got %v", streams)
+	}
+	for _, result := range []DiscoveredInstallation{
+		parse("systemd", implicit, "stdout"),
+		parse("docker", implicit, "stderr"),
+		parse("docker", `http { access_log off; server { server_name example.test; } }`, "stdout"),
+		parse("docker", `http { server { server_name example.test; access_log off; } }`, "stdout"),
+		parse("docker", `http { server { server_name example.test; access_log /logs/custom.log combined; } }`, "stdout"),
+	} {
+		if hasDiscoveryLog(result, logPath, "server-wide", "nginx-access") {
+			t.Fatalf("unexpected default access log: %+v", result)
+		}
+	}
+	custom := parse("docker", `error_log /logs/custom.log; http { server { server_name example.test; } }`, "stdout")
+	if hasDiscoveryLog(custom, logPath, "server-wide", "nginx-error") || !hasDiscoveryLog(custom, "/logs/custom.log", "server-wide", "nginx-error") {
+		t.Fatalf("explicit error log was replaced with the Docker default: %+v", custom)
+	}
+}
+
 func TestDiscoveryCaddyImportsAndApacheVirtualHosts(t *testing.T) {
 	files := fstest.MapFS{
 		"etc/caddy/Caddyfile": {Data: []byte(`{

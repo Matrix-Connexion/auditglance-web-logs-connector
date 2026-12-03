@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/x509"
 	"errors"
@@ -10,11 +11,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
 
 const hostCAPath = hostConfigDir + "/ca.pem"
+const hostPendingSetup = hostConfigDir + "/.setup-pending"
 
 type hostWizard struct {
 	input *bufio.Reader
@@ -68,11 +71,6 @@ func installInteractive(input io.Reader, output, diagnostic io.Writer, apiBase, 
 		return err
 	}
 	defer lock.Close()
-	if _, err := os.Lstat(hostConfigPath); err == nil {
-		return errors.New("connector is already configured. Run sudo auditglance-connector configure")
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return errors.New("cannot inspect connector config")
-	}
 	for _, origin := range []string{apiBase, connectorBase} {
 		parsed, err := url.Parse(origin)
 		if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil ||
@@ -82,7 +80,7 @@ func installInteractive(input io.Reader, output, diagnostic io.Writer, apiBase, 
 		}
 	}
 	config := Config{Version: 2, APIBase: strings.TrimSuffix(apiBase, "/"), ConnectorBase: strings.TrimSuffix(connectorBase, "/"), StateDir: hostStateDir}
-	additions := []hostFile{{path: hostUnitPath, data: hostServiceUnit, mode: 0644}}
+	var caData []byte
 	if caPath != "" {
 		if !cleanAbsolutePath(caPath) {
 			return errors.New("CA certificate must be an absolute regular file path")
@@ -92,26 +90,84 @@ func installInteractive(input io.Reader, output, diagnostic io.Writer, apiBase, 
 			return errors.New("cannot read the configured PEM CA certificate")
 		}
 		config.CAFile = hostCAPath
-		additions = append(additions, hostFile{path: hostCAPath, data: data, mode: 0644})
+		caData = data
 	}
-	executable, err := os.Executable()
-	if err != nil {
-		return errors.New("cannot locate the current connector binary")
-	}
-	executable, err = filepath.EvalSymlinks(executable)
-	if err != nil {
-		return errors.New("cannot resolve the current connector binary")
-	}
-	binary, _, err := readHostFile(executable, 64<<20)
-	if err != nil {
-		return errors.New("cannot read the current connector binary")
-	}
-	additions = append(additions, hostFile{path: hostBinary, data: binary, mode: 0755})
 	wizard := hostWizard{input: bufio.NewReaderSize(input, 4096), out: output}
+	if info, err := os.Lstat(hostConfigPath); err == nil {
+		if !info.Mode().IsRegular() {
+			return errors.New("connector config must be a regular file")
+		}
+		current, err := loadConfig(hostConfigPath)
+		if err != nil {
+			return errors.New("cannot use the existing connector configuration")
+		}
+		if resumed, err := resumeHostSetup(current, &config, caData, false, wizard, diagnostic); resumed || err != nil {
+			return err
+		}
+		return errors.New("connector is already configured. Run sudo auditglance-connector configure")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return errors.New("cannot inspect connector config")
+	}
+	if _, err := os.Lstat(filepath.Join(hostStateDir, identityFilename)); !errors.Is(err, os.ErrNotExist) {
+		return errors.New("connector credentials may already exist. Restore the matching connector.json before retrying setup")
+	}
+	if _, err := os.Lstat(hostRuntimeConfig); !errors.Is(err, os.ErrNotExist) {
+		return errors.New("a connector runtime configuration already exists. Restore the matching connector.json before retrying setup")
+	}
+	additions := []hostFile{{path: hostUnitPath, data: hostServiceUnit, mode: 0644}}
+	if caData != nil {
+		additions = append(additions, hostFile{path: hostCAPath, data: caData, mode: 0644})
+	}
+	binary, err := currentHostBinary()
+	if err != nil {
+		return err
+	}
+	additions = append(additions, binary)
 	if err := wizard.edit(&config); err != nil {
 		return err
 	}
 	return applyHostConfiguration(config, additions, true, func() ([]byte, error) { return readHostEnrollmentToken(output) }, wizard.yesDefault, output, diagnostic)
+}
+
+func resumeHostSetup(current Config, requested *Config, caData []byte, fromFile bool, wizard hostWizard, diagnostic io.Writer) (bool, error) {
+	if current.Version != scopedVersion || current.StateDir != hostStateDir {
+		return false, nil
+	}
+	marker, info, err := readHostFile(hostPendingSetup, 16)
+	pending := err == nil
+	if pending && (!hostFileOwner(info, 0, 0, 0600) || string(marker) != "pending\n") {
+		return true, errors.New("connector setup marker has an unexpected owner, mode or content")
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return true, errors.New("cannot inspect the connector setup marker")
+	}
+	if !pending {
+		if _, err := os.Lstat(filepath.Join(hostStateDir, identityFilename)); err == nil {
+			return false, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return true, errors.New("cannot inspect connector identity")
+		}
+		incomplete, err := legacySetupStopped()
+		if err != nil || !incomplete {
+			return false, err
+		}
+	}
+	if fromFile {
+		return true, errors.New("setup is incomplete. Run sudo auditglance-connector configure to finish it first")
+	}
+	if requested != nil && (requested.APIBase != current.APIBase || requested.ConnectorBase != current.ConnectorBase) {
+		return true, errors.New("setup already uses different HTTPS origins. Rerun the original install command or use sudo auditglance-connector configure")
+	}
+	if current.CAFile != "" && current.CAFile != hostCAPath {
+		return true, errors.New("cannot resume setup with an unmanaged CA path")
+	}
+	if caData != nil {
+		trusted, _, err := readHostFile(hostCAPath, 1<<20)
+		if err != nil || current.CAFile != hostCAPath || !bytes.Equal(trusted, caData) {
+			return true, errors.New("setup already uses a different CA. Rerun the original install command or use sudo auditglance-connector configure")
+		}
+	}
+	return true, finishHostSetup(current, pending, wizard, diagnostic)
 }
 
 func configureHost(input io.Reader, output, diagnostic io.Writer, approvedFile string) error {
@@ -123,6 +179,10 @@ func configureHost(input io.Reader, output, diagnostic io.Writer, approvedFile s
 	current, err := loadConfig(hostConfigPath)
 	if err != nil {
 		return errors.New("no usable installed connector config. Run the connector install command first")
+	}
+	wizard := hostWizard{input: bufio.NewReaderSize(input, 4096), out: output}
+	if resumed, err := resumeHostSetup(current, nil, nil, approvedFile != "", wizard, diagnostic); resumed || err != nil {
+		return err
 	}
 	var next Config
 	var confirmACL func(string) (bool, error)
@@ -142,7 +202,6 @@ func configureHost(input io.Reader, output, diagnostic io.Writer, approvedFile s
 		}
 	} else {
 		next = current
-		wizard := hostWizard{input: bufio.NewReaderSize(input, 4096), out: output}
 		if err := wizard.edit(&next); err != nil {
 			return err
 		}
@@ -167,7 +226,7 @@ func doctorHost(output io.Writer) error {
 	defer cancel()
 	fmt.Fprintln(output, "Checking log readiness as", hostUser, "in the connector sandbox.")
 	if err := runHostProbe(ctx, mounts, hostRuntimeConfig, true, output); err != nil {
-		printReadRemediation(config, output)
+		printReadRemediation(config, nil, output)
 		fmt.Fprintln(output, "Connector journal:", hostJournal)
 		return errors.New("one or more connector checks failed")
 	}
@@ -272,6 +331,9 @@ func (wizard hostWizard) edit(config *Config) error {
 		}
 	}
 	fmt.Fprintf(wizard.out, "%d installations, %d scopes, %d approved streams.\n", len(config.Installations), len(config.Scopes), len(config.Streams))
+	if !slices.ContainsFunc(config.Streams, func(stream V2Stream) bool { return stream.Enabled }) {
+		fmt.Fprintln(wizard.out, "No log streams are enabled. The connector can connect to AuditGlance, but log searches will return no results.")
+	}
 	confirm, err := wizard.yesDefault("Apply this configuration?")
 	if err != nil {
 		return err

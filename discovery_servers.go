@@ -11,7 +11,7 @@ import (
 const nginxCombined = `$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent"`
 const apacheCombined = `%h %l %u %t "%r" %>s %b "%{Referer}i" "%{User-Agent}i"`
 
-func discoverNginx(reader *discoveryConfigReader, config, base string) ([]discoveryRawSite, error) {
+func discoverNginx(reader *discoveryConfigReader, config, base string, dockerDefaults discoveryMapper) ([]discoveryRawSite, error) {
 	directives, err := reader.blocks(config, path.Dir(config), 0)
 	if err != nil {
 		return nil, err
@@ -41,10 +41,16 @@ func discoverNginx(reader *discoveryConfigReader, config, base string) ([]discov
 		}
 		rootError := nginxLogs(directives, base, formats, "error_log")
 		httpError := nginxLogs(http.children, base, formats, "error_log")
+		if rootError == nil && httpError == nil {
+			rootError = nginxDockerDefault(dockerDefaults, "/var/log/nginx/error.log", "nginx-error", "stderr")
+		}
 		if httpError == nil {
 			httpError = rootError
 		}
 		httpAccess := nginxLogs(http.children, base, formats, "access_log")
+		if httpAccess == nil {
+			httpAccess = nginxDockerDefault(dockerDefaults, "/var/log/nginx/access.log", "nginx-access", "stdout")
+		}
 		for _, server := range http.children {
 			if !directiveIs(server, "server") || !server.block {
 				continue
@@ -84,6 +90,20 @@ func discoverNginx(reader *discoveryConfigReader, config, base string) ([]discov
 		}
 	}
 	return sites, nil
+}
+
+func nginxDockerDefault(mapper discoveryMapper, filename, format, expectedStream string) []discoveryRawLog {
+	if mapper == nil {
+		return nil
+	}
+	// Standard Nginx images link these implicit files to Docker's stdout and stderr.
+	// Offer a default only when the host mapper verifies that channel and its log file.
+	mapped, err := mapper(filename)
+	_, envelope, stream := decodeDockerJSONTarget(mapped)
+	if err != nil || envelope != "docker-json" || stream != expectedStream {
+		return nil
+	}
+	return []discoveryRawLog{{path: filename, format: format, stdStream: stream}}
 }
 
 func directiveIs(directive discoveryDirective, name string) bool {

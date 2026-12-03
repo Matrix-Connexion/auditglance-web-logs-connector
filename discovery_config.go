@@ -378,7 +378,11 @@ func discoverConfig(install DiscoveredInstallation, filesystem fs.FS, config, ba
 	var err error
 	switch install.Server {
 	case "nginx":
-		sites, err = discoverNginx(&reader, config, base)
+		var dockerDefaults discoveryMapper
+		if install.Runtime == "docker" || install.Runtime == "docker-compose" {
+			dockerDefaults = mapper
+		}
+		sites, err = discoverNginx(&reader, config, base, dockerDefaults)
 	case "caddy":
 		sites, err = discoverCaddy(&reader, config, base)
 	case "apache":

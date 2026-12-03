@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -23,6 +25,27 @@ type hostFile struct {
 	mode os.FileMode
 	uid  int
 	gid  int
+}
+
+func hostFileOwner(info os.FileInfo, uid, gid int, mode os.FileMode) bool {
+	stat := info.Sys().(*syscall.Stat_t)
+	return stat.Uid == uint32(uid) && stat.Gid == uint32(gid) && info.Mode().Perm() == mode
+}
+
+func currentHostBinary() (hostFile, error) {
+	executable, err := os.Executable()
+	if err != nil {
+		return hostFile{}, errors.New("cannot locate the current connector binary")
+	}
+	executable, err = filepath.EvalSymlinks(executable)
+	if err != nil {
+		return hostFile{}, errors.New("cannot resolve the current connector binary")
+	}
+	binary, _, err := readHostFile(executable, 64<<20)
+	if err != nil {
+		return hostFile{}, errors.New("cannot read the current connector binary")
+	}
+	return hostFile{path: hostBinary, data: binary, mode: 0755}, nil
 }
 
 func readHostFile(path string, limit int64) ([]byte, os.FileInfo, error) {
@@ -212,97 +235,52 @@ func applyHostConfiguration(config Config, additions []hostFile, initial bool, p
 	if err := setupDirectories(uid, gid); err != nil {
 		return err
 	}
-	probeContext, stopProbe := context.WithTimeout(context.Background(), 35*time.Second)
-	defer stopProbe()
-	beforeActive := hostCommand(probeContext, "systemctl", "is-active", "--quiet", hostUnit) == nil
-	beforeEnabled := hostCommand(probeContext, "systemctl", "is-enabled", "--quiet", hostUnit) == nil
-	touchedService := false
-	preflight := func(path string) error {
-		if _, err := loadConfig(path); err != nil {
-			return fmt.Errorf("invalid staged connector config: %w", err)
-		}
-		if err := runHostProbe(probeContext, mounts, path, false, diagnostic); err != nil {
-			printReadRemediation(config, diagnostic)
-			if confirmACL != nil && hostTool("setfacl") {
-				apply, promptErr := confirmACL("Grant read-only ACL access to " + hostUser + " for these approved log files now?")
-				if promptErr == nil && apply {
-					if aclErr := applyReadACLs(probeContext, config, diagnostic); aclErr == nil {
-						if retryErr := runHostProbe(probeContext, mounts, path, false, diagnostic); retryErr == nil {
-							fmt.Fprintln(diagnostic, "Read-only ACLs applied and verified inside the connector sandbox.")
-							return nil
-						}
-					} else {
-						fmt.Fprintf(diagnostic, "Could not apply all ACLs automatically: %v\n", aclErr)
-					}
+	if initial {
+		var enrollErr error
+		additions = append(additions, pendingHostFile())
+		err := installFiles(append(additions, files...), func() error {
+			if err := preflightHostConfig(config, mounts, hostRuntimeConfig, confirmACL, diagnostic); err != nil {
+				return err
+			}
+			enrollErr = enrollServiceAccount(uid, gid, promptToken, diagnostic)
+			if enrollErr != nil {
+				if enrolled, _ := hostEnrollmentIdentity(uid, gid); enrolled {
+					return nil // Keep the configuration if enrollment persisted an identity before failing.
 				}
 			}
-			return fmt.Errorf("connector readiness check failed. Inspect local file permissions and retry: %w", err)
-		}
-		return nil
-	}
-	if !initial {
-		path, err := stageRuntimeConfig(files[1])
+			return enrollErr
+		})
 		if err != nil {
 			return err
 		}
-		defer os.Remove(path)
-		if err := preflight(path); err != nil {
-			return err
+		if enrollErr != nil {
+			return setupStillPending(enrollErr)
 		}
+		return activateHostSetup(output, diagnostic)
 	}
-	if beforeActive {
-		touchedService = true
-		stopContext, stop := context.WithTimeout(context.Background(), 35*time.Second)
-		err = hostCommand(stopContext, "systemctl", "stop", hostUnit)
-		stop()
+	path, err := stageRuntimeConfig(files[1])
+	if err != nil {
+		return err
 	}
-	if err == nil {
-		err = installFiles(append(additions, files...), func() error {
-			if initial {
-				if err := preflight(hostRuntimeConfig); err != nil {
-					return err
-				}
-				if err := enrollServiceAccount(uid, gid, promptToken, diagnostic); err != nil {
-					return err
-				}
-			}
-			touchedService = true
-			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-			defer cancel()
-			if err := hostCommand(ctx, "systemctl", "daemon-reload"); err != nil {
-				return errors.New("cannot reload the connector unit")
-			}
-			if err := hostCommand(ctx, "systemctl", "start", hostUnit); err != nil {
-				return errors.New("connector service did not start")
-			}
-			for range 3 {
-				if err := hostCommand(ctx, "systemctl", "is-active", "--quiet", hostUnit); err != nil {
-					return errors.New("connector service exited during startup")
-				}
-				time.Sleep(400 * time.Millisecond)
-			}
-			if initial && hostCommand(ctx, "systemctl", "enable", hostUnit) != nil {
-				return errors.New("cannot enable connector startup")
-			}
-			return nil
-		})
-	} else {
+	defer os.Remove(path)
+	if err := preflightHostConfig(config, mounts, path, confirmACL, diagnostic); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	beforeActive := hostCommand(ctx, "systemctl", "is-active", "--quiet", hostUnit) == nil
+	if beforeActive && hostCommand(ctx, "systemctl", "stop", hostUnit) != nil {
 		err = errors.New("cannot stop the previous connector service before applying configuration")
 	}
+	cancel()
 	if err == nil {
-		fmt.Fprintln(output, "Connector configuration applied.")
-		fmt.Fprintln(output, "Check file readiness with sudo auditglance-connector doctor.")
-		fmt.Fprintln(output, "Connector journal:", hostJournal)
-		return nil
+		err = installFiles(files, func() error { return startHostService(false) })
 	}
-	if !touchedService {
-		return err
+	if err == nil {
+		printHostSetupComplete(output)
+		return nil
 	}
 	restore, restoreCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer restoreCancel()
-	if initial && !beforeEnabled {
-		_ = hostCommand(restore, "systemctl", "disable", hostUnit)
-	}
 	restoreErr := hostCommand(restore, "systemctl", "daemon-reload")
 	if beforeActive {
 		restoreErr = errors.Join(restoreErr, hostCommand(restore, "systemctl", "restart", hostUnit))
@@ -314,6 +292,247 @@ func applyHostConfiguration(config Config, additions []hostFile, initial bool, p
 	}
 	fmt.Fprintln(diagnostic, "Connector journal:", hostJournal)
 	return err
+}
+
+func pendingHostFile() hostFile {
+	return hostFile{path: hostPendingSetup, data: []byte("pending\n"), mode: 0600}
+}
+
+func legacySetupStopped() (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	binary := hostToolPath("systemctl")
+	if binary == "" {
+		return false, errors.New("systemctl is unavailable")
+	}
+	command := exec.CommandContext(ctx, binary, "show", "--property=ActiveState", "--property=UnitFileState", hostUnit)
+	command.Env = hostCommandEnvironment()
+	data, err := command.Output()
+	if err != nil {
+		return false, errors.New("cannot inspect the previous connector service state")
+	}
+	states := strings.Split(string(data), "\n")
+	var stopped, disabled bool
+	for _, state := range states {
+		stopped = stopped || state == "ActiveState=inactive" || state == "ActiveState=failed"
+		disabled = disabled || state == "UnitFileState=disabled"
+	}
+	return stopped && disabled, nil
+}
+
+func finishHostSetup(config Config, pending bool, wizard hostWizard, diagnostic io.Writer) error {
+	uid, gid, err := hostServiceAccount(false)
+	if err != nil {
+		return err
+	}
+	if err := setupDirectories(uid, gid); err != nil {
+		return err
+	}
+	files, mounts, err := graphFiles(config, gid)
+	if err != nil {
+		return err
+	}
+	var missing []hostFile
+	for index, file := range files {
+		data, info, err := readHostFile(file.path, maxConfigBytes)
+		if index != 0 && errors.Is(err, os.ErrNotExist) {
+			missing = append(missing, file)
+			continue
+		}
+		if err != nil || !hostFileOwner(info, file.uid, file.gid, file.mode) || (index != 0 && !bytes.Equal(data, file.data)) {
+			return fmt.Errorf("cannot resume setup because %s differs from the approved configuration", file.path)
+		}
+	}
+	if config.CAFile != "" {
+		_, info, err := readHostFile(config.CAFile, 1<<20)
+		if err != nil || !hostFileOwner(info, 0, 0, 0644) {
+			return errors.New("cannot resume setup because the installed CA is unavailable or unmanaged")
+		}
+	}
+	fmt.Fprintln(wizard.out, "Resuming setup with the approved log configuration.")
+	if !pending {
+		binary, err := currentHostBinary()
+		if err != nil {
+			return err
+		}
+		missing = append(missing, binary, pendingHostFile())
+	}
+	if err := installFiles(missing, func() error {
+		return preflightHostConfig(config, mounts, hostRuntimeConfig, wizard.yesDefault, diagnostic)
+	}); err != nil {
+		return err
+	}
+	if err := enrollServiceAccount(uid, gid, func() ([]byte, error) { return readHostEnrollmentToken(wizard.out) }, diagnostic); err != nil {
+		return setupStillPending(err)
+	}
+	return activateHostSetup(wizard.out, diagnostic)
+}
+
+func setupStillPending(err error) error {
+	return fmt.Errorf("%w. Run sudo auditglance-connector configure to resume setup", err)
+}
+
+func activateHostSetup(output, diagnostic io.Writer) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	wasActive := hostCommand(ctx, "systemctl", "is-active", "--quiet", hostUnit) == nil
+	wasEnabled := hostCommand(ctx, "systemctl", "is-enabled", "--quiet", hostUnit) == nil
+	cancel()
+	if err := startHostService(true); err != nil {
+		restore, stop := context.WithTimeout(context.Background(), 30*time.Second)
+		defer stop()
+		if !wasActive {
+			_ = hostCommand(restore, "systemctl", "stop", hostUnit)
+		}
+		if !wasEnabled {
+			_ = hostCommand(restore, "systemctl", "disable", hostUnit)
+		}
+		fmt.Fprintln(diagnostic, "Connector journal:", hostJournal)
+		return setupStillPending(err)
+	}
+	if err := os.Remove(hostPendingSetup); err != nil {
+		return setupStillPending(errors.New("connector started but the setup marker could not be removed"))
+	}
+	printHostSetupComplete(output)
+	return nil
+}
+
+func startHostService(enable bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	if err := hostCommand(ctx, "systemctl", "daemon-reload"); err != nil {
+		return errors.New("cannot reload the connector unit")
+	}
+	if err := hostCommand(ctx, "systemctl", "start", hostUnit); err != nil {
+		return errors.New("connector service did not start")
+	}
+	for range 3 {
+		if err := hostCommand(ctx, "systemctl", "is-active", "--quiet", hostUnit); err != nil {
+			return errors.New("connector service exited during startup")
+		}
+		time.Sleep(400 * time.Millisecond)
+	}
+	if enable && hostCommand(ctx, "systemctl", "enable", hostUnit) != nil {
+		return errors.New("cannot enable connector startup")
+	}
+	return nil
+}
+
+func printHostSetupComplete(output io.Writer) {
+	fmt.Fprintln(output, "Connector configuration applied.")
+	fmt.Fprintln(output, "Check file readiness with sudo auditglance-connector doctor.")
+	fmt.Fprintln(output, "Connector journal:", hostJournal)
+}
+
+func preflightHostConfig(config Config, mounts []hostMount, path string, confirmACL func(string) (bool, error), diagnostic io.Writer) error {
+	if _, err := loadConfig(path); err != nil {
+		return fmt.Errorf("invalid staged connector config: %w", err)
+	}
+	var result bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	probeErr := runHostProbe(ctx, mounts, path, false, io.MultiWriter(diagnostic, &result))
+	cancel()
+	if probeErr == nil {
+		return nil
+	}
+	denied := permissionDeniedStreams(config, result.Bytes())
+	if len(denied.Streams) == 0 {
+		return fmt.Errorf("connector log readiness check failed. Review the diagnostics above and retry: %w", probeErr)
+	}
+	rotationDirs := dockerRotationDirectories(config.Streams, denied.Streams)
+	aclAvailable := hostTool("setfacl")
+	if confirmACL != nil && aclAvailable {
+		for _, dir := range rotationDirs {
+			fmt.Fprintln(diagnostic, "Granting access also sets an inherited read ACL for Docker log rotation in", dir)
+		}
+		apply, err := confirmACL("Grant " + hostUser + " read-only access to the approved logs that need it?")
+		if err != nil {
+			return err
+		}
+		if apply {
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			aclErr := applyReadACLs(ctx, denied, rotationDirs, diagnostic)
+			cancel()
+			if aclErr == nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+				retryErr := runHostProbe(ctx, mounts, path, false, diagnostic)
+				cancel()
+				if retryErr == nil {
+					fmt.Fprintln(diagnostic, "Read-only access verified inside the connector sandbox.")
+					return nil
+				}
+			} else {
+				fmt.Fprintf(diagnostic, "Could not grant all approved log permissions: %v\n", aclErr)
+			}
+		}
+	}
+	printReadRemediation(denied, rotationDirs, diagnostic)
+	return errors.New("approved logs need read permissions. Apply the access steps above and rerun the same setup command")
+}
+
+func dockerRotationDirectory(stream V2Stream, approved []V2Stream) string {
+	if stream.Envelope != "docker-json" || !cleanAbsolutePath(stream.Path) {
+		return ""
+	}
+	dir := filepath.Dir(stream.Path)
+	id := filepath.Base(dir)
+	if filepath.Dir(dir) != "/var/lib/docker/containers" || !discoveryContainerID.MatchString(id) || filepath.Base(stream.Path) != id+"-json.log" {
+		return ""
+	}
+	for _, other := range approved {
+		if filepath.Dir(other.Path) == dir && (other.Path != stream.Path || other.Envelope != stream.Envelope) {
+			return ""
+		}
+	}
+	return dir
+}
+
+func dockerRotationDirectories(approved, denied []V2Stream) []string {
+	var dirs []string
+	for _, stream := range denied {
+		dir := dockerRotationDirectory(stream, approved)
+		if dir != "" && !slices.Contains(dirs, dir) && rootControlledDockerLog(stream.Path) {
+			dirs = append(dirs, dir)
+		}
+	}
+	return dirs
+}
+
+func rootControlledDockerLog(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || !rootControlled(info) {
+		return false
+	}
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		info, err := os.Lstat(dir)
+		if err != nil || !info.IsDir() || !rootControlled(info) {
+			return false
+		}
+		if dir == "/" {
+			return true
+		}
+	}
+}
+
+func rootControlled(info os.FileInfo) bool {
+	return info.Sys().(*syscall.Stat_t).Uid == 0 && info.Mode().Perm()&0022 == 0
+}
+
+func permissionDeniedStreams(config Config, diagnostics []byte) Config {
+	lines := strings.Split(string(diagnostics), "\n")
+	denied := Config{}
+	for index, stream := range config.Streams {
+		if !stream.Enabled {
+			continue
+		}
+		expected := fmt.Sprintf("Stream %d: permission_denied", index+1)
+		for _, line := range lines {
+			if line == expected {
+				denied.Streams = append(denied.Streams, stream)
+				break
+			}
+		}
+	}
+	return denied
 }
 
 func stageRuntimeConfig(runtime hostFile) (string, error) {
@@ -392,7 +611,7 @@ func inspectApprovedConfig(path string, probeTransport bool, output io.Writer) e
 		}
 	}
 	if active == 0 {
-		fmt.Fprintln(output, "All log streams are disabled. The connector will remain enrolled and will not scan.")
+		fmt.Fprintln(output, "No log streams are enabled. The connector will not scan logs.")
 	}
 	if probeTransport {
 		err = probeHostedTransport(config, roots, output)
@@ -423,20 +642,27 @@ func inspectRetainedLogs(path string) (int, bool) {
 	return count, complete
 }
 
-func printReadRemediation(config Config, output io.Writer) {
+func printReadRemediation(config Config, rotationDirs []string, output io.Writer) {
+	if !hostTool("setfacl") {
+		fmt.Fprintln(output, "The setfacl command is missing. Install the acl package for your distribution, then rerun setup to grant access interactively.")
+		fmt.Fprintln(output, "  Debian or Ubuntu: sudo apt-get install acl")
+		fmt.Fprintln(output, "  Fedora or RHEL: sudo dnf install acl")
+		fmt.Fprintln(output, "  openSUSE: sudo zypper install acl")
+	}
 	fmt.Fprintln(output, "Grant the dedicated connector account directory listing and read access only for approved log files.")
-	for index, stream := range config.Streams {
+	for _, stream := range config.Streams {
 		if stream.Enabled {
-			fmt.Fprintf(output, "Stream %d (%s)\n", index+1, stream.Label)
-			fmt.Fprintf(output, "  sudo setfacl -m u:%s:r-x -- %s\n", hostUser, shellWord(filepath.Dir(stream.Path)))
-			fmt.Fprintf(output, "  sudo setfacl -m u:%s:r-- -- %s\n", hostUser, shellWord(stream.Path))
+			fmt.Fprintln(output, stream.Label)
+			fmt.Fprintf(output, "  sudo setfacl -P -m u:%s:r-x -- %s\n", hostUser, shellWord(filepath.Dir(stream.Path)))
+			fmt.Fprintf(output, "  sudo setfacl -P -m u:%s:r-- -- %s\n", hostUser, shellWord(stream.Path))
 			printRetainedRemediation(stream.Path, output)
 		}
 	}
-	fmt.Fprintln(output, "Keep the same named-user read ACL on approved rotations and on new log files through the web server or logrotate configuration.")
-	if !hostTool("setfacl") {
-		fmt.Fprintln(output, "Install your distribution's POSIX ACL tooling if setfacl is unavailable.")
+	for _, dir := range rotationDirs {
+		fmt.Fprintln(output, "Set inherited read access for Docker-created rotations in this container directory.")
+		fmt.Fprintf(output, "  sudo setfacl -P -d -m u:%s:r-- -- %s\n", hostUser, shellWord(dir))
 	}
+	fmt.Fprintln(output, "Keep the same named-user read ACL on approved rotations and on new log files through the web server or logrotate configuration.")
 }
 
 func printRetainedRemediation(path string, output io.Writer) {
@@ -453,7 +679,7 @@ func printRetainedRemediation(path string, output io.Writer) {
 			continue
 		}
 		file.Close()
-		fmt.Fprintf(output, "  sudo setfacl -m u:%s:r-- -- %s\n", hostUser, shellWord(filepath.Join(dir, candidate.name)))
+		fmt.Fprintf(output, "  sudo setfacl -P -m u:%s:r-- -- %s\n", hostUser, shellWord(filepath.Join(dir, candidate.name)))
 	}
 }
 
@@ -461,7 +687,12 @@ func shellWord(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
 }
 
-func applyReadACLs(ctx context.Context, config Config, output io.Writer) error {
+func applyReadACLs(ctx context.Context, config Config, rotationDirs []string, output io.Writer) error {
+	for _, dir := range rotationDirs {
+		if err := hostCommand(ctx, "setfacl", "-P", "-d", "-m", "u:"+hostUser+":r--", "--", dir); err != nil {
+			return fmt.Errorf("Docker rotation directory %s: %w", dir, err)
+		}
+	}
 	seenDirs := make(map[string]bool)
 	var allErr error
 	for _, stream := range config.Streams {
@@ -471,13 +702,11 @@ func applyReadACLs(ctx context.Context, config Config, output io.Writer) error {
 		dir := filepath.Dir(stream.Path)
 		if !seenDirs[dir] {
 			seenDirs[dir] = true
-			if err := hostCommand(ctx, "setfacl", "-m", "u:"+hostUser+":r-x", "--", dir); err != nil {
+			if err := hostCommand(ctx, "setfacl", "-P", "-m", "u:"+hostUser+":r-x", "--", dir); err != nil {
 				allErr = errors.Join(allErr, fmt.Errorf("directory %s: %w", dir, err))
 			}
-			// Also grant default ACL when supported so future rotated files inherit read access.
-			_ = hostCommand(ctx, "setfacl", "-d", "-m", "u:"+hostUser+":r--", "--", dir)
 		}
-		if err := hostCommand(ctx, "setfacl", "-m", "u:"+hostUser+":r--", "--", stream.Path); err != nil {
+		if err := hostCommand(ctx, "setfacl", "-P", "-m", "u:"+hostUser+":r--", "--", stream.Path); err != nil {
 			allErr = errors.Join(allErr, fmt.Errorf("file %s: %w", stream.Path, err))
 		}
 		if root, err := openLogRoot(dir); err == nil {
@@ -485,7 +714,7 @@ func applyReadACLs(ctx context.Context, config Config, output io.Writer) error {
 			root.Close()
 			for _, candidate := range candidates {
 				rotatedPath := filepath.Join(dir, candidate.name)
-				if err := hostCommand(ctx, "setfacl", "-m", "u:"+hostUser+":r--", "--", rotatedPath); err != nil {
+				if err := hostCommand(ctx, "setfacl", "-P", "-m", "u:"+hostUser+":r--", "--", rotatedPath); err != nil {
 					fmt.Fprintf(output, "Warning: could not set ACL on rotated log %s\n", rotatedPath)
 				}
 			}
@@ -503,19 +732,11 @@ func upgradeHost(output, diagnostic io.Writer) error {
 	if _, err := loadConfig(hostConfigPath); err != nil {
 		return errors.New("no installed connector configuration found. Run install first")
 	}
-	executable, err := os.Executable()
+	binary, err := currentHostBinary()
 	if err != nil {
-		return errors.New("cannot locate the current connector binary")
+		return err
 	}
-	executable, err = filepath.EvalSymlinks(executable)
-	if err != nil {
-		return errors.New("cannot resolve the current connector binary")
-	}
-	binary, _, err := readHostFile(executable, 64<<20)
-	if err != nil {
-		return errors.New("cannot read the current connector binary")
-	}
-	files := []hostFile{{path: hostBinary, data: binary, mode: 0755}}
+	files := []hostFile{binary}
 	// An existing unit can carry the host administrator's approved access and hardening settings.
 	if _, err := os.Lstat(hostUnitPath); errors.Is(err, os.ErrNotExist) {
 		files = append(files, hostFile{path: hostUnitPath, data: hostServiceUnit, mode: 0644})

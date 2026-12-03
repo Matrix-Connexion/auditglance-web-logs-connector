@@ -19,6 +19,11 @@ Open-source, read-only Go connector for **AuditGlance Web Logs**. It runs on you
 1. Open **Sources → Connect source** in your AuditGlance workspace and name your server.
 2. Copy the one-command server install snippet shown in the portal (it auto-detects `amd64`/`arm64`, downloads the matching GitHub Release binary, verifies its SHA-256 digest, and launches `sudo ./auditglance-connector install ...`).
 3. Review discovered web servers and log streams, confirm read-only ACL setup if prompted, and paste the one-time enrollment token when prompted (echo is disabled).
+4. Return to the browser. Once the source shows readable streams, open **Search logs** to check a recent request.
+
+For a standard Nginx container using Docker's `json-file` driver, discovery can find the default access and error output even when the Nginx configuration has no log directives. If discovery misses a container log, choose **Add a local log file manually**, enter the Docker log path, and select its output channel. Add stdout and stderr separately when you need both.
+
+If Docker recreates a web server container, run `sudo auditglance-connector configure`. When discovery finds a single replacement for a missing installation-wide log, it offers to update the existing stream and keeps its saved scope.
 
 ### Host management commands
 

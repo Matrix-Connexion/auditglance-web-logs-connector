@@ -98,3 +98,46 @@ func TestInstallerRestoresPriorFilesWhenApplyFails(t *testing.T) {
 		t.Fatalf("fresh unit survived rollback: %v", err)
 	}
 }
+
+func TestInstallerTargetsACLsOnlyAtDeniedApprovedStreams(t *testing.T) {
+	approved := Config{Streams: []V2Stream{
+		{ID: "readable", Enabled: true},
+		{ID: "denied", Enabled: true},
+		{ID: "disabled"},
+		{ID: "missing", Enabled: true},
+	}}
+	probe := []byte("Stream 1: readable inside the connector sandbox\nStream 2: permission_denied\n" +
+		"Stream 3: permission_denied\nStream 4: missing\n")
+	denied := permissionDeniedStreams(approved, probe)
+	if len(denied.Streams) != 1 || denied.Streams[0].ID != "denied" {
+		t.Fatalf("ACL remediation included streams that did not need new read permissions: %+v", denied.Streams)
+	}
+}
+
+func TestInstallerDockerRotationRequiresCanonicalUnmixedLogDirectory(t *testing.T) {
+	id := strings.Repeat("a", 64)
+	dir := "/var/lib/docker/containers/" + id
+	stdout := V2Stream{Path: dir + "/" + id + "-json.log", Envelope: "docker-json", DockerStream: "stdout", Enabled: true}
+	stderr := stdout
+	stderr.DockerStream = "stderr"
+	if got := dockerRotationDirectory(stdout, []V2Stream{stdout, stderr}); got != dir {
+		t.Fatalf("Docker channels sharing one log do not qualify for rotation access: %q", got)
+	}
+	for _, test := range []struct {
+		name string
+		log  V2Stream
+		more []V2Stream
+	}{
+		{"different ID", V2Stream{Path: dir + "/" + strings.Repeat("b", 64) + "-json.log", Envelope: "docker-json"}, nil},
+		{"ordinary directory", V2Stream{Path: "/srv/containers/" + id + "/" + id + "-json.log", Envelope: "docker-json"}, nil},
+		{"different envelope", V2Stream{Path: stdout.Path}, nil},
+		{"mixed directory", stdout, []V2Stream{{Path: dir + "/ordinary.log"}}},
+		{"noncanonical path", V2Stream{Path: dir + "/./" + id + "-json.log", Envelope: "docker-json"}, nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := dockerRotationDirectory(test.log, append([]V2Stream{test.log}, test.more...)); got != "" {
+				t.Fatalf("unverified path was eligible for inherited ACLs: %s", got)
+			}
+		})
+	}
+}

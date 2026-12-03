@@ -39,7 +39,8 @@ func readHostEnrollmentToken(output io.Writer) ([]byte, error) {
 		syscall.Syscall(syscall.SYS_IOCTL, terminal.Fd(), syscall.TCSETS, uintptr(unsafe.Pointer(&original)))
 		fmt.Fprintln(output)
 	}()
-	fmt.Fprint(output, "Paste the one-time enrollment token from AuditGlance: ")
+	fmt.Fprintln(output, "Copy the one-time enrollment token from AuditGlance. Your input will be hidden.")
+	fmt.Fprint(output, "Paste the token, then press Enter: ")
 	type inputResult struct {
 		data []byte
 		err  error
@@ -69,15 +70,23 @@ func readHostEnrollmentToken(output io.Writer) ([]byte, error) {
 	}
 }
 
+func hostEnrollmentIdentity(uid, gid int) (bool, error) {
+	info, err := os.Lstat(filepath.Join(hostStateDir, identityFilename))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil || !info.Mode().IsRegular() || !hostFileOwner(info, uid, gid, 0600) {
+		return false, errors.New("cannot use the existing connector identity. Check that it belongs to the connector account and has mode 0600")
+	}
+	return true, nil
+}
+
 func enrollServiceAccount(uid, gid int, prompt func() ([]byte, error), diagnostic io.Writer) error {
-	if info, err := os.Lstat(filepath.Join(hostStateDir, identityFilename)); err == nil {
-		if !info.Mode().IsRegular() {
-			return errors.New("existing connector identity is not a regular file")
-		}
+	if enrolled, err := hostEnrollmentIdentity(uid, gid); err != nil {
+		return err
+	} else if enrolled {
 		fmt.Fprintln(diagnostic, "Reusing the existing connector identity.")
 		return nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return errors.New("cannot inspect connector identity")
 	}
 	if prompt == nil {
 		return errors.New("initial setup needs an interactive enrollment token")
@@ -115,6 +124,11 @@ func enrollServiceAccount(uid, gid int, prompt func() ([]byte, error), diagnosti
 	command.Env = hostCommandEnvironment()
 	if err := command.Run(); err != nil {
 		return errors.New("enrollment failed. Confirm the HTTPS origins and CA, and issue a fresh token if it was already used")
+	}
+	if enrolled, err := hostEnrollmentIdentity(uid, gid); err != nil {
+		return err
+	} else if !enrolled {
+		return errors.New("enrollment did not persist a connector identity")
 	}
 	return nil
 }
